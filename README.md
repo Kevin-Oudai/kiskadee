@@ -11,7 +11,7 @@ Kiskadee is a Windows Forms app for turning web novel chapters into local audio 
 - Provides Phone Transfer for moving completed audio to a phone over local Wi-Fi.
 - Keeps transfer backups under `_phone_transfer_backup` with titled batch folders.
 - Lists and repairs missing audio from the generated manifest.
-- Saves a user-selected default audio output folder through Preferences.
+- Saves a user-selected default audio output folder through App Settings.
 
 ## Run From Source
 
@@ -29,6 +29,6 @@ For portable use, keep `Kiskadee.exe` beside the `tools` folder so Piper voices 
 
 ## Version
 
-Current version: `1.23.0`
+Current version: `1.23.1`
 
 See [VERSION.md](VERSION.md) for the changelog.

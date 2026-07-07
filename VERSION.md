@@ -1,6 +1,6 @@
 # Version
 
-Current version: 1.23.0
+Current version: 1.23.1
 
 Version numbering continues from the original Python-script lineage.
 
@@ -18,6 +18,11 @@ When program behavior changes, update:
 - this file's current version and changelog
 
 ## Changelog
+
+### 1.23.1 - 2026-07-07
+
+- Moved the default output folder controls from the Preferences menu into an App Settings section in the main window.
+- Removed the Preferences menu so output-folder settings are managed from the visible settings panel.
 
 ### 1.23.0 - 2026-07-07
 
