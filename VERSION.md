@@ -1,6 +1,6 @@
 # Version
 
-Current version: 1.22.0
+Current version: 1.23.0
 
 Version numbering continues from the original Python-script lineage.
 
@@ -18,6 +18,12 @@ When program behavior changes, update:
 - this file's current version and changelog
 
 ## Changelog
+
+### 1.23.0 - 2026-07-07
+
+- Removed the OneDrive-specific hardcoded audio output folder default.
+- Added a Preferences menu for setting, saving, or clearing the default audio output folder.
+- Kiskadee now prompts for a default output folder when no saved output folder preference exists.
 
 ### 1.22.0 - 2026-07-07
 

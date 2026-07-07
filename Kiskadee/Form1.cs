@@ -76,6 +76,8 @@ public partial class Form1 : Form
     private Label _storageLabel = null!;
     private ProgressBar _progressBar = null!;
     private TextBox _logBox = null!;
+    private ToolStripMenuItem _preferencesMenu = null!;
+    private bool _promptedForOutputFolder;
 
     public Form1()
     {
@@ -85,6 +87,7 @@ public partial class Form1 : Form
         LoadAppSettings();
         LoadUrlHistory();
         LoadVoices();
+        Shown += (_, _) => PromptForDefaultOutputFolderIfMissing();
     }
 
     private void ConfigureHttpClient()
@@ -115,12 +118,17 @@ public partial class Form1 : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 2,
+            RowCount = 3,
             Padding = new Padding(0),
         };
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(root);
+
+        var menu = BuildMenuBar();
+        root.Controls.Add(menu, 0, 0);
+        MainMenuStrip = menu;
 
         var header = new TableLayoutPanel
         {
@@ -132,7 +140,7 @@ public partial class Form1 : Form
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 66));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 260));
-        root.Controls.Add(header, 0, 0);
+        root.Controls.Add(header, 0, 1);
 
         var logoBox = new PictureBox
         {
@@ -216,7 +224,7 @@ public partial class Form1 : Form
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 380));
         content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.Controls.Add(content, 0, 1);
+        root.Controls.Add(content, 0, 2);
 
         var mainColumn = new TableLayoutPanel
         {
@@ -274,7 +282,7 @@ public partial class Form1 : Form
         {
             Anchor = AnchorStyles.Left | AnchorStyles.Right,
             Margin = new Padding(0, 3, 8, 0),
-            Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "OneDrive", "audio", "novel")
+            PlaceholderText = "Choose a base folder for generated audio"
         };
         sourceGrid.Controls.Add(_outputBox, 1, 1);
         var browseButton = new Button { Text = "Browse", Width = 95, Height = 28, Anchor = AnchorStyles.Right };
@@ -351,6 +359,39 @@ public partial class Form1 : Form
         };
         logPanel.Controls.Add(_logBox);
         UpdateStorageLabel();
+    }
+
+    private MenuStrip BuildMenuBar()
+    {
+        var menu = new MenuStrip
+        {
+            Dock = DockStyle.Fill,
+            GripStyle = ToolStripGripStyle.Hidden,
+            BackColor = Color.White,
+            Padding = new Padding(8, 2, 0, 2)
+        };
+
+        var fileMenu = new ToolStripMenuItem("&File");
+        fileMenu.DropDownItems.Add(new ToolStripMenuItem("E&xit", null, (_, _) => Close()));
+
+        _preferencesMenu = new ToolStripMenuItem("&Preferences");
+        _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem(
+            "Set Default Output Folder...",
+            null,
+            (_, _) => ChooseDefaultOutputFolderFromPreferences()));
+        _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem(
+            "Use Current Output Folder as Default",
+            null,
+            (_, _) => SaveCurrentOutputFolderAsDefault()));
+        _preferencesMenu.DropDownItems.Add(new ToolStripSeparator());
+        _preferencesMenu.DropDownItems.Add(new ToolStripMenuItem(
+            "Clear Default Output Folder",
+            null,
+            (_, _) => ClearDefaultOutputFolder()));
+
+        menu.Items.Add(fileMenu);
+        menu.Items.Add(_preferencesMenu);
+        return menu;
     }
 
     private static NumericUpDown AddNumber(TableLayoutPanel panel, string label, int min, int max, int value, int column, int row)
@@ -524,6 +565,11 @@ public partial class Form1 : Form
         var settings = _settingsStore.Read();
         _autoAudioWorkersBox.Checked = settings.AutoAudioWorkers;
         _audioWorkersBox.Value = Math.Clamp(settings.AudioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers);
+        if (!string.IsNullOrWhiteSpace(settings.DefaultOutputFolder))
+        {
+            _outputBox.Text = settings.DefaultOutputFolder.Trim();
+        }
+
         UpdateAudioWorkerControls();
     }
 
@@ -531,12 +577,20 @@ public partial class Form1 : Form
     {
         try
         {
-            _settingsStore.Save(new AppSettings(autoAudioWorkers, Math.Clamp(audioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers)));
+            _settingsStore.Save(new AppSettings(
+                autoAudioWorkers,
+                Math.Clamp(audioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers),
+                _outputBox?.Text.Trim() ?? string.Empty));
         }
         catch (Exception ex) when (IsPathAccessException(ex))
         {
             Log($"Could not save app settings: {ex.GetBaseException().Message}");
         }
+    }
+
+    private void SaveCurrentAppSettings()
+    {
+        SaveAppSettings(_autoAudioWorkersBox.Checked, (int)_audioWorkersBox.Value);
     }
 
     private void UpdateAudioWorkerControls()
@@ -2693,6 +2747,7 @@ public partial class Form1 : Form
         _outputBox.Enabled = !running;
         _autoAudioWorkersBox.Enabled = !running;
         _audioWorkersBox.Enabled = !running && !_autoAudioWorkersBox.Checked;
+        _preferencesMenu.Enabled = !running;
         _phoneTransferButton.Enabled = true;
         _missingChaptersButton.Enabled = !running;
         SetProgress(false);
@@ -2797,16 +2852,131 @@ public partial class Form1 : Form
         return Path.Combine(AppContext.BaseDirectory, RootLogFileName);
     }
 
-    private void BrowseOutputFolder()
+    private void PromptForDefaultOutputFolderIfMissing()
+    {
+        if (_promptedForOutputFolder || !string.IsNullOrWhiteSpace(_outputBox.Text))
+        {
+            return;
+        }
+
+        _promptedForOutputFolder = true;
+        var result = MessageBox.Show(
+            "Choose a default output folder for generated audio. You can change it later from Preferences.",
+            "Default Output Folder",
+            MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Information);
+
+        if (result == DialogResult.OK && TryChooseOutputFolder("Choose the default base folder for generated audio", out var selectedPath))
+        {
+            _outputBox.Text = selectedPath;
+            SaveCurrentAppSettings();
+            UpdateStorageLabel();
+        }
+    }
+
+    private void ChooseDefaultOutputFolderFromPreferences()
+    {
+        if (IsRunInProgress())
+        {
+            MessageBox.Show("Stop the active run before changing preferences.", "Run Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (TryChooseOutputFolder("Choose the default base folder for generated audio", out var selectedPath))
+        {
+            _outputBox.Text = selectedPath;
+            SaveCurrentAppSettings();
+            UpdateStorageLabel();
+            SetStatus("Default output folder saved");
+        }
+    }
+
+    private void SaveCurrentOutputFolderAsDefault()
+    {
+        if (IsRunInProgress())
+        {
+            MessageBox.Show("Stop the active run before changing preferences.", "Run Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var path = _outputBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            MessageBox.Show("Choose an output folder first.", "Missing Output Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        SaveCurrentAppSettings();
+        SetStatus("Default output folder saved");
+    }
+
+    private void ClearDefaultOutputFolder()
+    {
+        if (IsRunInProgress())
+        {
+            MessageBox.Show("Stop the active run before changing preferences.", "Run Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var result = MessageBox.Show(
+            "Clear the saved default output folder? Kiskadee will ask for one again next time it starts.",
+            "Clear Default Output Folder",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+        if (result != DialogResult.Yes)
+        {
+            return;
+        }
+
+        _outputBox.Clear();
+        SaveCurrentAppSettings();
+        UpdateStorageLabel();
+        SetStatus("Default output folder cleared");
+    }
+
+    private bool TryChooseOutputFolder(string description, out string selectedPath)
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "Choose the base folder for novel audio",
-            SelectedPath = Directory.Exists(_outputBox.Text) ? _outputBox.Text : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            Description = description,
+            SelectedPath = ResolveFolderDialogStartPath()
         };
+
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
-            _outputBox.Text = dialog.SelectedPath;
+            selectedPath = dialog.SelectedPath;
+            return true;
+        }
+
+        selectedPath = string.Empty;
+        return false;
+    }
+
+    private string ResolveFolderDialogStartPath()
+    {
+        var current = _outputBox.Text.Trim();
+        if (Directory.Exists(current))
+        {
+            return current;
+        }
+
+        var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        return Directory.Exists(documents)
+            ? documents
+            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    private bool IsRunInProgress()
+    {
+        return _runTask is { IsCompleted: false };
+    }
+
+    private void BrowseOutputFolder()
+    {
+        if (TryChooseOutputFolder("Choose the base folder for novel audio", out var selectedPath))
+        {
+            _outputBox.Text = selectedPath;
+            SaveCurrentAppSettings();
             UpdateStorageLabel();
         }
     }

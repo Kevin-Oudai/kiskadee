@@ -21,7 +21,7 @@ For sharing, put the published `Kiskadee.exe` beside the `tools` folder so Piper
 ## Usage
 
 1. Paste a supported chapter URL, or choose one from the saved URL dropdown.
-2. Choose an output base folder.
+2. Choose an output base folder. If no default is saved, Kiskadee prompts you to choose one on startup.
 3. Set the starting chapter number and delay range.
 4. Choose a Piper voice.
 5. Click `Start`.
@@ -36,6 +36,7 @@ Piper writes WAV files, then `ffmpeg` converts each chapter to MP3 when `MP3 via
 
 - `Pause` waits between steps without losing progress.
 - `Stop` requests cancellation. If speech synthesis is actively writing a chapter, it may finish that chapter before stopping.
+- `Preferences` lets you set, save, or clear the default output folder used on future launches.
 - `Max chapters, 0 = all` is useful for testing one or two chapters before running a full novel.
 - `Auto audio workers` chooses a safe MP3 worker count from the computer's CPU, up to `4`. Turn it off to set a manual MP3 worker count from `1` to `20`.
 - Fetched chapter text is spooled to restart-safe `tts-text-queue` files so scraping can continue while text-to-speech conversion catches up.
