@@ -1,6 +1,6 @@
 # Version
 
-Current version: 1.24.0
+Current version: 1.25.0
 
 Version numbering continues from the original Python-script lineage.
 
@@ -18,6 +18,12 @@ When program behavior changes, update:
 - this file's current version and changelog
 
 ## Changelog
+
+### 1.25.0 - 2026-07-07
+
+- Added managed local AI editor support using a bundled `tools\ai-editor` llama.cpp runtime and GGUF model.
+- Added a `Local AI editor before TTS` run option, AI bundle status check, strict copy-editor prompt, chapter chunking, output validation, and fallback to the offline editor cleanup.
+- Updated release packaging guidance for full bundles that include the app, Piper tools, and the local AI editor bundle without committing binaries to Git.
 
 ### 1.24.0 - 2026-07-07
 

@@ -51,4 +51,5 @@ internal sealed record AppSettings(
     bool AutoAudioWorkers = true,
     int AudioWorkers = 3,
     string DefaultOutputFolder = "",
-    bool EditorCleanup = false);
+    bool EditorCleanup = false,
+    bool LocalAiEditor = false);

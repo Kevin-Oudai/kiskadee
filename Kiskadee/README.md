@@ -16,7 +16,7 @@ Create a self-contained Windows executable:
 dotnet publish .\Kiskadee\Kiskadee.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
 ```
 
-For sharing, put the published `Kiskadee.exe` beside the `tools` folder so Piper voices are available.
+For sharing, put the published `Kiskadee.exe` beside the `tools` folder and bundled `ffmpeg` folder so Piper voices, MP3 conversion, and the local AI editor bundle are available.
 
 ## Usage
 
@@ -39,6 +39,8 @@ Piper writes WAV files, then `ffmpeg` converts each chapter to MP3 when `MP3 via
 - `App Settings` lets you set, save, or clear the default output folder used on future launches.
 - `Max chapters, 0 = all` is useful for testing one or two chapters before running a full novel.
 - `Editor cleanup before TTS` applies conservative punctuation, spacing, capitalization, duplicate-word, and common contraction fixes before audio generation. It also writes likely recurring character names to `editor_name_glossary_<novel>.txt` in the novel output folder for review.
+- `Local AI editor before TTS` starts the bundled `tools\ai-editor` llama.cpp runtime and uses the local GGUF model as a strict copy editor. Kiskadee validates AI output and falls back to non-AI cleanup if the model output looks unsafe.
+- `AI Bundle` in `App Settings` checks whether the local AI editor runtime and model are installed beside the app.
 - `Auto audio workers` chooses a safe MP3 worker count from the computer's CPU, up to `4`. Turn it off to set a manual MP3 worker count from `1` to `20`.
 - Fetched chapter text is spooled to restart-safe `tts-text-queue` files so scraping can continue while text-to-speech conversion catches up.
 - On resume, queued text metadata is used to continue new fetching after the last contiguous queued chapter instead of refetching saved text.

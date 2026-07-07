@@ -67,6 +67,7 @@ public partial class Form1 : Form
     private CheckBox _preferMp3Box = null!;
     private CheckBox _skipNotesBox = null!;
     private CheckBox _editorCleanupBox = null!;
+    private CheckBox _localAiEditorBox = null!;
     private Button _startButton = null!;
     private Button _pauseButton = null!;
     private Button _stopButton = null!;
@@ -297,13 +298,16 @@ public partial class Form1 : Form
         var setDefaultFolderButton = new Button { Text = "Set Folder", Width = 104, Height = 28 };
         var saveDefaultFolderButton = new Button { Text = "Save Current", Width = 104, Height = 28 };
         var clearDefaultFolderButton = new Button { Text = "Clear", Width = 104, Height = 28 };
+        var aiBundleButton = new Button { Text = "AI Bundle", Width = 104, Height = 28 };
         StyleButton(setDefaultFolderButton, ButtonKind.Secondary);
         StyleButton(saveDefaultFolderButton, ButtonKind.Secondary);
         StyleButton(clearDefaultFolderButton, ButtonKind.Secondary);
+        StyleButton(aiBundleButton, ButtonKind.Secondary);
         setDefaultFolderButton.Click += (_, _) => ChooseDefaultOutputFolderFromSettings();
         saveDefaultFolderButton.Click += (_, _) => SaveCurrentOutputFolderAsDefault();
         clearDefaultFolderButton.Click += (_, _) => ClearDefaultOutputFolder();
-        outputButtons.Controls.AddRange([setDefaultFolderButton, saveDefaultFolderButton, clearDefaultFolderButton]);
+        aiBundleButton.Click += (_, _) => ShowAiEditorBundleStatus();
+        outputButtons.Controls.AddRange([setDefaultFolderButton, saveDefaultFolderButton, clearDefaultFolderButton, aiBundleButton]);
         appSettingsGrid.Controls.Add(outputButtons, 0, 2);
 
         var settingsGrid = CreateSection(sideColumn, "Run Settings", "Voice, chapter range, pacing, and MP3 output", row: 1, columnCount: 2);
@@ -332,6 +336,7 @@ public partial class Form1 : Form
         _preferMp3Box = new CheckBox { Text = "MP3 via ffmpeg", Checked = true, Enabled = false, AutoSize = true, Margin = new Padding(0, 2, 0, 3) };
         _skipNotesBox = new CheckBox { Text = "Skip likely translator notes", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
         _editorCleanupBox = new CheckBox { Text = "Editor cleanup before TTS", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
+        _localAiEditorBox = new CheckBox { Text = "Local AI editor before TTS", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
         settingsGrid.Controls.Add(_resumeBox, 0, 9);
         settingsGrid.SetColumnSpan(_resumeBox, 2);
         settingsGrid.Controls.Add(_preferMp3Box, 0, 10);
@@ -340,6 +345,8 @@ public partial class Form1 : Form
         settingsGrid.SetColumnSpan(_skipNotesBox, 2);
         settingsGrid.Controls.Add(_editorCleanupBox, 0, 12);
         settingsGrid.SetColumnSpan(_editorCleanupBox, 2);
+        settingsGrid.Controls.Add(_localAiEditorBox, 0, 13);
+        settingsGrid.SetColumnSpan(_localAiEditorBox, 2);
 
         var actionsPanel = CreateActionsPanel(sideColumn, row: 2);
         _startButton = new Button { Text = "Start", Width = 332, Height = 40 };
@@ -550,6 +557,7 @@ public partial class Form1 : Form
         _autoAudioWorkersBox.Checked = settings.AutoAudioWorkers;
         _audioWorkersBox.Value = Math.Clamp(settings.AudioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers);
         _editorCleanupBox.Checked = settings.EditorCleanup;
+        _localAiEditorBox.Checked = settings.LocalAiEditor;
         if (!string.IsNullOrWhiteSpace(settings.DefaultOutputFolder))
         {
             _outputBox.Text = settings.DefaultOutputFolder.Trim();
@@ -566,7 +574,8 @@ public partial class Form1 : Form
                 autoAudioWorkers,
                 Math.Clamp(audioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers),
                 _outputBox?.Text.Trim() ?? string.Empty,
-                _editorCleanupBox?.Checked ?? false));
+                _editorCleanupBox?.Checked ?? false,
+                _localAiEditorBox?.Checked ?? false));
         }
         catch (Exception ex) when (IsPathAccessException(ex))
         {
@@ -692,6 +701,7 @@ public partial class Form1 : Form
             _preferMp3Box.Checked,
             _skipNotesBox.Checked,
             _editorCleanupBox.Checked,
+            _localAiEditorBox.Checked,
             autoAudioWorkers,
             audioWorkerCount);
         return true;
@@ -728,6 +738,7 @@ public partial class Form1 : Form
             ? $"MP3 workers: up to {config.AudioWorkerCount} (auto from {Environment.ProcessorCount} logical CPU(s))"
             : $"MP3 workers: up to {config.AudioWorkerCount} (manual)");
         Log($"Editor cleanup: {(config.EditorCleanup ? "on" : "off")}");
+        Log($"Local AI editor: {(config.LocalAiEditor ? "on" : "off")}");
         Log("Fetched text is spooled to disk, then processed by the single Piper queue.");
 
         _runTask = Task.Run(() => RunCrawlerAsync(config, _runCts.Token));
@@ -1197,6 +1208,7 @@ public partial class Form1 : Form
     {
         Exception? error = null;
         await using var piperSession = new PersistentPiperSession(config, Log);
+        await using var aiEditorSession = await LocalAiEditorSession.TryStartAsync(config.LocalAiEditor, config.OutputFolder, Log, token);
 
         try
         {
@@ -1207,7 +1219,7 @@ public partial class Form1 : Form
 
                 try
                 {
-                    var wavJob = await ProcessPiperJobAsync(config, makeMp3, completionTracker, piperSession, job, token);
+                    var wavJob = await ProcessPiperJobAsync(config, makeMp3, completionTracker, piperSession, aiEditorSession, job, token);
                     if (wavJob is not null)
                     {
                         await writer.WriteAsync(wavJob, token);
@@ -1235,6 +1247,7 @@ public partial class Form1 : Form
         bool makeMp3,
         ChapterCompletionTracker completionTracker,
         PersistentPiperSession piperSession,
+        LocalAiEditorSession? aiEditorSession,
         ChapterJob job,
         CancellationToken token)
     {
@@ -1257,7 +1270,7 @@ public partial class Form1 : Form
         readTimer.Stop();
         Log($"Chapter {job.ChapterIndex} loaded queued text in {FormatDuration(readTimer.Elapsed)} ({content.Length:N0} chars).");
 
-        return await WritePiperWavJobAsync(content, outputPath, makeMp3, config, piperSession, job, chapterTimer, token);
+        return await WritePiperWavJobAsync(content, outputPath, makeMp3, config, piperSession, aiEditorSession, job, chapterTimer, token);
     }
 
     private async Task ProcessConversionQueueAsync(
@@ -2300,6 +2313,7 @@ public partial class Form1 : Form
         bool makeMp3,
         RunConfig config,
         PersistentPiperSession piperSession,
+        LocalAiEditorSession? aiEditorSession,
         ChapterJob job,
         Stopwatch chapterTimer,
         CancellationToken token)
@@ -2313,6 +2327,23 @@ public partial class Form1 : Form
             await SaveEditorNameGlossaryAsync(config, editorResult.CharacterNames, token);
             Log(
                 $"Chapter {job.ChapterIndex} editor cleanup: {originalCharacterCount:N0} raw chars, {content.Length:N0} edited chars, likely names {FormatNameList(editorResult.CharacterNames)}.");
+        }
+
+        if (config.LocalAiEditor && aiEditorSession is not null)
+        {
+            var aiTimer = Stopwatch.StartNew();
+            var aiResult = await aiEditorSession.EditAsync(content, job.ChapterTitle, job.ChapterIndex, token);
+            aiTimer.Stop();
+            if (aiResult.Accepted)
+            {
+                content = aiResult.Text;
+                Log(
+                    $"Chapter {job.ChapterIndex} local AI editor accepted in {FormatDuration(aiTimer.Elapsed)}: {aiResult.InputLength:N0} input chars, {content.Length:N0} edited chars.");
+            }
+            else
+            {
+                Log($"Chapter {job.ChapterIndex} local AI editor skipped: {aiResult.Reason}");
+            }
         }
 
         content = CleanForTts(content);
@@ -2442,7 +2473,7 @@ public partial class Form1 : Form
         CancellationToken token)
     {
         var repairJob = new ChapterJob(chapterIndex, string.Empty, Path.GetFileNameWithoutExtension(outputPath), null, string.Empty);
-        var wavJob = await WritePiperWavJobAsync(content, outputPath, makeMp3, config, piperSession, repairJob, Stopwatch.StartNew(), token);
+        var wavJob = await WritePiperWavJobAsync(content, outputPath, makeMp3, config, piperSession, null, repairJob, Stopwatch.StartNew(), token);
         var completed = false;
 
         try
@@ -2801,6 +2832,7 @@ public partial class Form1 : Form
         _autoAudioWorkersBox.Enabled = !running;
         _audioWorkersBox.Enabled = !running && !_autoAudioWorkersBox.Checked;
         _editorCleanupBox.Enabled = !running;
+        _localAiEditorBox.Enabled = !running;
         _phoneTransferButton.Enabled = true;
         _missingChaptersButton.Enabled = !running;
         SetProgress(false);
@@ -2856,6 +2888,7 @@ public partial class Form1 : Form
         AppendRootLogLine($"OutputFolder: {config.OutputFolder}");
         AppendRootLogLine($"AudioWorkers: {config.AudioWorkerCount} ({(config.AutoAudioWorkers ? "auto" : "manual")})");
         AppendRootLogLine($"EditorCleanup: {config.EditorCleanup}");
+        AppendRootLogLine($"LocalAiEditor: {config.LocalAiEditor}");
     }
 
     private void Log(string message)
@@ -2995,6 +3028,15 @@ public partial class Form1 : Form
 
         MessageBox.Show("Stop the active run before changing settings.", "Run Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
         return false;
+    }
+
+    private void ShowAiEditorBundleStatus()
+    {
+        MessageBox.Show(
+            LocalAiEditorSession.DescribeBundleStatus(),
+            "AI Editor Bundle",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private bool TryChooseOutputFolder(string description, out string selectedPath)
@@ -3933,6 +3975,7 @@ public partial class Form1 : Form
         bool PreferMp3,
         bool SkipLikelyTranslatorNotes,
         bool EditorCleanup,
+        bool LocalAiEditor,
         bool AutoAudioWorkers,
         int AudioWorkerCount);
 

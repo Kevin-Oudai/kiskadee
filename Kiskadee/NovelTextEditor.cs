@@ -52,7 +52,7 @@ internal static class NovelTextEditor
     public static EditorCleanupResult Clean(string text)
     {
         var source = text ?? string.Empty;
-        var characterNames = DetectLikelyCharacterNames(source);
+        var characterNames = DetectCharacterNames(source);
         var cleaned = NormalizeEditorText(source);
         cleaned = RepairWrappedLines(cleaned);
         cleaned = ApplyCommonSpellingFixes(cleaned);
@@ -68,7 +68,7 @@ internal static class NovelTextEditor
             characterNames);
     }
 
-    private static IReadOnlyList<string> DetectLikelyCharacterNames(string text)
+    public static IReadOnlyList<string> DetectCharacterNames(string text)
     {
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
