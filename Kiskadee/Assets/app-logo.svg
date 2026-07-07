@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Kiskadee logo">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#10807b"/>
+      <stop offset="1" stop-color="#184174"/>
+    </linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="58" fill="url(#bg)"/>
+  <path d="M38 70 13 79l24 15 18-12z" fill="#744826"/>
+  <ellipse cx="68" cy="80" rx="32" ry="27" fill="#ffcf4c"/>
+  <path d="M36 64c12-18 31-23 51-12 13 7 15 27 1 35-18 11-42 2-52-23z" fill="#5c3d26"/>
+  <path d="M48 70c14-11 35-8 42 3-3 17-23 25-39 16-7-4-8-13-3-19z" fill="#845630"/>
+  <ellipse cx="85" cy="45" rx="22" ry="22" fill="#fff"/>
+  <path d="M67 40c5-14 20-22 37-10 8 6 10 17 3 25-11 9-28 8-40-1z" fill="#16191c"/>
+  <ellipse cx="82" cy="57" rx="11" ry="10" fill="#fff"/>
+  <path d="M105 42 123 47l-18 6z" fill="#221f1c"/>
+  <path d="M74 33h27" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="94" cy="43" r="4" fill="#fff"/>
+</svg>

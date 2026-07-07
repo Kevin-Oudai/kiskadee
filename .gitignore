@@ -1,0 +1,20 @@
+bin/
+obj/
+.vs/
+*.csproj.user
+*.user
+*.suo
+
+# Generated release packages and bundled runtime tools.
+dist/
+ffmpeg/
+tools/
+*.zip
+Kiskadee.log
+
+# Legacy/generated scraper artifacts.
+__pycache__/
+*.pyc
+images/
+page.html
+novels_data.json
