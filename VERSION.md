@@ -1,6 +1,6 @@
 # Version
 
-Current version: 1.23.1
+Current version: 1.24.0
 
 Version numbering continues from the original Python-script lineage.
 
@@ -18,6 +18,11 @@ When program behavior changes, update:
 - this file's current version and changelog
 
 ## Changelog
+
+### 1.24.0 - 2026-07-07
+
+- Added optional editor cleanup before TTS to improve line-by-line translated text with conservative spacing, punctuation, capitalization, duplicate-word, and common contraction fixes.
+- Editor cleanup detects likely recurring character names and maintains an `editor_name_glossary_<novel>.txt` file in the novel output folder for review.
 
 ### 1.23.1 - 2026-07-07
 

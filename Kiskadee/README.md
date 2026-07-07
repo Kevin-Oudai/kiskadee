@@ -38,6 +38,7 @@ Piper writes WAV files, then `ffmpeg` converts each chapter to MP3 when `MP3 via
 - `Stop` requests cancellation. If speech synthesis is actively writing a chapter, it may finish that chapter before stopping.
 - `App Settings` lets you set, save, or clear the default output folder used on future launches.
 - `Max chapters, 0 = all` is useful for testing one or two chapters before running a full novel.
+- `Editor cleanup before TTS` applies conservative punctuation, spacing, capitalization, duplicate-word, and common contraction fixes before audio generation. It also writes likely recurring character names to `editor_name_glossary_<novel>.txt` in the novel output folder for review.
 - `Auto audio workers` chooses a safe MP3 worker count from the computer's CPU, up to `4`. Turn it off to set a manual MP3 worker count from `1` to `20`.
 - Fetched chapter text is spooled to restart-safe `tts-text-queue` files so scraping can continue while text-to-speech conversion catches up.
 - On resume, queued text metadata is used to continue new fetching after the last contiguous queued chapter instead of refetching saved text.

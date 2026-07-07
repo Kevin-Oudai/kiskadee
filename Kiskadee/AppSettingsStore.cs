@@ -47,4 +47,8 @@ internal sealed class AppSettingsStore
     }
 }
 
-internal sealed record AppSettings(bool AutoAudioWorkers = true, int AudioWorkers = 3, string DefaultOutputFolder = "");
+internal sealed record AppSettings(
+    bool AutoAudioWorkers = true,
+    int AudioWorkers = 3,
+    string DefaultOutputFolder = "",
+    bool EditorCleanup = false);

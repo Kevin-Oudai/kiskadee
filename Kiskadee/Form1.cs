@@ -66,6 +66,7 @@ public partial class Form1 : Form
     private CheckBox _resumeBox = null!;
     private CheckBox _preferMp3Box = null!;
     private CheckBox _skipNotesBox = null!;
+    private CheckBox _editorCleanupBox = null!;
     private Button _startButton = null!;
     private Button _pauseButton = null!;
     private Button _stopButton = null!;
@@ -330,12 +331,15 @@ public partial class Form1 : Form
         _resumeBox = new CheckBox { Text = "Resume saved progress", Checked = true, AutoSize = true, Margin = new Padding(0, 9, 0, 3) };
         _preferMp3Box = new CheckBox { Text = "MP3 via ffmpeg", Checked = true, Enabled = false, AutoSize = true, Margin = new Padding(0, 2, 0, 3) };
         _skipNotesBox = new CheckBox { Text = "Skip likely translator notes", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
+        _editorCleanupBox = new CheckBox { Text = "Editor cleanup before TTS", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
         settingsGrid.Controls.Add(_resumeBox, 0, 9);
         settingsGrid.SetColumnSpan(_resumeBox, 2);
         settingsGrid.Controls.Add(_preferMp3Box, 0, 10);
         settingsGrid.SetColumnSpan(_preferMp3Box, 2);
         settingsGrid.Controls.Add(_skipNotesBox, 0, 11);
         settingsGrid.SetColumnSpan(_skipNotesBox, 2);
+        settingsGrid.Controls.Add(_editorCleanupBox, 0, 12);
+        settingsGrid.SetColumnSpan(_editorCleanupBox, 2);
 
         var actionsPanel = CreateActionsPanel(sideColumn, row: 2);
         _startButton = new Button { Text = "Start", Width = 332, Height = 40 };
@@ -545,6 +549,7 @@ public partial class Form1 : Form
         var settings = _settingsStore.Read();
         _autoAudioWorkersBox.Checked = settings.AutoAudioWorkers;
         _audioWorkersBox.Value = Math.Clamp(settings.AudioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers);
+        _editorCleanupBox.Checked = settings.EditorCleanup;
         if (!string.IsNullOrWhiteSpace(settings.DefaultOutputFolder))
         {
             _outputBox.Text = settings.DefaultOutputFolder.Trim();
@@ -560,7 +565,8 @@ public partial class Form1 : Form
             _settingsStore.Save(new AppSettings(
                 autoAudioWorkers,
                 Math.Clamp(audioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers),
-                _outputBox?.Text.Trim() ?? string.Empty));
+                _outputBox?.Text.Trim() ?? string.Empty,
+                _editorCleanupBox?.Checked ?? false));
         }
         catch (Exception ex) when (IsPathAccessException(ex))
         {
@@ -685,6 +691,7 @@ public partial class Form1 : Form
             _resumeBox.Checked,
             _preferMp3Box.Checked,
             _skipNotesBox.Checked,
+            _editorCleanupBox.Checked,
             autoAudioWorkers,
             audioWorkerCount);
         return true;
@@ -720,6 +727,7 @@ public partial class Form1 : Form
         Log(config.AutoAudioWorkers
             ? $"MP3 workers: up to {config.AudioWorkerCount} (auto from {Environment.ProcessorCount} logical CPU(s))"
             : $"MP3 workers: up to {config.AudioWorkerCount} (manual)");
+        Log($"Editor cleanup: {(config.EditorCleanup ? "on" : "off")}");
         Log("Fetched text is spooled to disk, then processed by the single Piper queue.");
 
         _runTask = Task.Run(() => RunCrawlerAsync(config, _runCts.Token));
@@ -1608,6 +1616,62 @@ public partial class Form1 : Form
 
     private static string GetQueuedTextMetadataPath(string textPath) => $"{textPath}.json";
 
+    private static async Task SaveEditorNameGlossaryAsync(
+        RunConfig config,
+        IReadOnlyList<string> characterNames,
+        CancellationToken token)
+    {
+        if (characterNames.Count == 0)
+        {
+            return;
+        }
+
+        var glossaryPath = Path.Combine(config.OutputFolder, $"editor_name_glossary_{config.NovelSlug}.txt");
+        var existingLines = Array.Empty<string>();
+        if (File.Exists(glossaryPath))
+        {
+            var existingText = await ReadAllTextWithRetryAsync(glossaryPath, token);
+            existingLines = existingText
+                .Split(["\r\n", "\n"], StringSplitOptions.None);
+        }
+
+        var comments = existingLines
+            .Select(line => line.TrimEnd())
+            .Where(line => line.TrimStart().StartsWith("#", StringComparison.Ordinal))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (comments.Count == 0)
+        {
+            comments.Add("# Kiskadee editor name glossary");
+            comments.Add("# Review this list when line-by-line translations spell names inconsistently.");
+        }
+
+        var names = existingLines
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0 && !line.StartsWith("#", StringComparison.Ordinal))
+            .Concat(characterNames)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var content = string.Join(Environment.NewLine, comments)
+            + Environment.NewLine
+            + Environment.NewLine
+            + string.Join(Environment.NewLine, names)
+            + Environment.NewLine;
+        await WriteAllTextWithRetryAsync(glossaryPath, content, token);
+    }
+
+    private static string FormatNameList(IReadOnlyList<string> characterNames)
+    {
+        if (characterNames.Count == 0)
+        {
+            return "none";
+        }
+
+        return string.Join(", ", characterNames.Take(8));
+    }
+
     private static bool QueuedTextExists(RunConfig config, int chapterIndex)
     {
         var queueFolder = Path.Combine(config.OutputFolder, TextQueueFolderName);
@@ -2242,6 +2306,15 @@ public partial class Form1 : Form
     {
         var originalCharacterCount = content.Length;
         var cleanTimer = Stopwatch.StartNew();
+        if (config.EditorCleanup)
+        {
+            var editorResult = NovelTextEditor.Clean(content);
+            content = editorResult.Text;
+            await SaveEditorNameGlossaryAsync(config, editorResult.CharacterNames, token);
+            Log(
+                $"Chapter {job.ChapterIndex} editor cleanup: {originalCharacterCount:N0} raw chars, {content.Length:N0} edited chars, likely names {FormatNameList(editorResult.CharacterNames)}.");
+        }
+
         content = CleanForTts(content);
         cleanTimer.Stop();
 
@@ -2727,6 +2800,7 @@ public partial class Form1 : Form
         _outputBox.Enabled = !running;
         _autoAudioWorkersBox.Enabled = !running;
         _audioWorkersBox.Enabled = !running && !_autoAudioWorkersBox.Checked;
+        _editorCleanupBox.Enabled = !running;
         _phoneTransferButton.Enabled = true;
         _missingChaptersButton.Enabled = !running;
         SetProgress(false);
@@ -2781,6 +2855,7 @@ public partial class Form1 : Form
         AppendRootLogLine($"StartUrl: {config.StartUrl}");
         AppendRootLogLine($"OutputFolder: {config.OutputFolder}");
         AppendRootLogLine($"AudioWorkers: {config.AudioWorkerCount} ({(config.AutoAudioWorkers ? "auto" : "manual")})");
+        AppendRootLogLine($"EditorCleanup: {config.EditorCleanup}");
     }
 
     private void Log(string message)
@@ -3857,6 +3932,7 @@ public partial class Form1 : Form
         bool Resume,
         bool PreferMp3,
         bool SkipLikelyTranslatorNotes,
+        bool EditorCleanup,
         bool AutoAudioWorkers,
         int AudioWorkerCount);
 
