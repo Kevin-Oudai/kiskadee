@@ -1,134 +1,84 @@
 # Kiskadee
 
-Kiskadee is a Windows Forms app for turning supported web novel chapters into local audio files. It extracts chapter text, follows the next chapter link, optionally cleans or edits rough translated prose, and generates audio with bundled local tools.
+[![Latest release](https://img.shields.io/github/v/release/Kevin-Oudai/kiskadee?display_name=tag)](https://github.com/Kevin-Oudai/kiskadee/releases/latest)
+![Windows](https://img.shields.io/badge/platform-Windows-0078D4)
+![.NET](https://img.shields.io/badge/.NET-10.0-512BD4)
 
-Current version: `1.25.0`
+Kiskadee is a Windows desktop application that turns supported web-novel chapters into organized local audio. It follows chapters, resumes interrupted work, cleans text before narration, and keeps speech generation and optional AI editing on your computer.
 
-## What Is Included
+![Kiskadee main window](docs/screenshots/main-window.png)
 
-- Web novel scraper with saved URL history and resume support.
-- Piper text-to-speech using the bundled `tools\piper` folder.
-- MP3 conversion using bundled `ffmpeg\ffmpeg.exe` or an installed `ffmpeg` on PATH.
-- Optional offline editor cleanup for spacing, punctuation, capitalization, repeated words, and common contraction fixes.
-- Optional managed local AI editor using the bundled `tools\ai-editor` llama.cpp runtime and GGUF model.
-- Phone Transfer for moving completed audio to a phone over local Wi-Fi.
-- Transfer backups under `_phone_transfer_backup` with titled batch folders.
-- Missing Audio repair from the generated audio manifest.
+Current version: **1.29.1**
 
-## Recommended Install
+## Download
 
-Download the latest release from:
+Get the newest version from [GitHub Releases](https://github.com/Kevin-Oudai/kiskadee/releases/latest).
 
-https://github.com/Kevin-Oudai/kiskadee/releases
+| Download | Best for | Contents |
+| --- | --- | --- |
+| `Kiskadee-v1.29.1-win-x64-full.zip` | Most users | Kiskadee, FFmpeg, the optional local AI editor, and third-party license files |
+| `Kiskadee-v1.29.1-win-x64.exe` | Existing installations and advanced users | Self-contained app only; FFmpeg and optional runtimes must already be available |
+| `Kiskadee-v1.29.1-sha256.txt` | Verification | SHA-256 checksums for the downloadable files |
 
-Use the full Windows bundle when available:
+Kiskadee requires 64-bit Windows. Windows TTS uses voices already installed with Windows and does not require a cloud account. MP3 output requires the bundled `ffmpeg\ffmpeg.exe` or an FFmpeg installation on `PATH`.
 
-- `Kiskadee-v<version>-win-x64-full.zip`
+## Quick Start
 
-That bundle is intended to contain:
+1. Download the full ZIP and extract it to a normal folder such as `Documents\Kiskadee`.
+2. Run `Kiskadee.exe`.
+3. Choose a folder for generated audio.
+4. Paste a supported chapter URL.
+5. Keep **Windows TTS — fast & clear** selected for the quickest, most reliable narration.
+6. Set a small chapter limit for the first test, then choose **Start creating audio**.
 
-```text
-Kiskadee.exe
-ffmpeg\
-  ffmpeg.exe
-tools\
-  piper\
-    piper\
-      piper.exe
-    voices\
-      *.onnx
-      *.onnx.json
-  ai-editor\
-    runtime\
-      llama-server.exe
-      *.dll
-    models\
-      qwen2.5-1.5b-instruct-q4_k_m.gguf
-```
+Kiskadee creates a separate folder for each novel and saves progress, manifests, queued text, character context, and finished audio there. Close Kiskadee before replacing files during an upgrade; your output library and AppData settings remain separate.
 
-Install steps:
+For the complete walkthrough, see the [User Guide](docs/USER_GUIDE.md).
 
-1. Extract the zip to a normal folder you own, for example `Documents\Kiskadee`.
-2. Keep `Kiskadee.exe` beside the `tools` and `ffmpeg` folders.
-3. Run `Kiskadee.exe`.
-4. In `App Settings`, choose a default output folder for generated audio.
-5. Click `AI Bundle` to confirm whether the local AI editor runtime and model are installed.
+## Supported Chapter Layouts
 
-Avoid extracting the app into protected Windows folders. If OneDrive causes file locks, use a normal local folder such as `Documents\Kiskadee Audio` for generated audio.
+Kiskadee includes parsers for:
 
-## Upgrade
+- Slashrealm chapter pages
+- NovelBin-style pages that expose a `chapter-content` section
+- NovelArrow-style pages that serialize chapter data through Next.js
 
-1. Close Kiskadee.
-2. Download the newest release bundle.
-3. Extract it over the old app folder, or extract it to a new folder.
-4. Keep your generated audio output folder separate from the app folder.
+Website layouts can change without warning. Test one or two chapters first, respect the site's terms and rate limits, and stop if Kiskadee cannot identify the chapter text or next link.
 
-Kiskadee stores user settings under your Windows app data folder, so the default output folder and run preferences survive app upgrades.
+## Highlights
 
-## Basic Use
+- Fast offline Windows text-to-speech with installed Microsoft voices.
+- Optional Piper neural narration for users who prefer its voice style.
+- MP3 conversion and multi-worker audio processing through FFmpeg.
+- Resume-safe scraping, disk-backed text queues, and missing-audio repair.
+- Conservative text cleanup plus an optional local llama.cpp copy editor.
+- Persistent per-novel character context, occurrence ranking, and careful pronoun correction.
+- Phone downloads over trusted local Wi-Fi with resumable ZIP transfers and inactivity-based expiry.
+- Visible transfer-backup restore and deletion controls.
+- Guarded whole-novel deletion with exact scope review and two default-No confirmations.
+- Local speech and editing: novel text is fetched from the selected chapter host, but narration and AI processing stay on the computer.
 
-1. Paste a supported chapter URL into `Start chapter URL`.
-2. Choose or confirm the default output folder in `App Settings`.
-3. Choose a Piper voice.
-4. Set `Start #` and `Max chapters`.
-   - `Max chapters = 0` means keep going until the novel has no next chapter link.
-   - Use a small number first when testing a new site or novel.
-5. Choose cleanup/editing options.
-6. Click `Start`.
+## Application Views
 
-Kiskadee creates one subfolder per novel under the output folder. Progress, manifests, queued text, logs, and repair metadata are saved inside that novel folder.
+| Phone Transfer | Novel Library |
+| --- | --- |
+| ![Phone Transfer window showing audio and backup selection](docs/screenshots/phone-transfer.png) | ![Novel Library showing saved novels and deletion safeguards](docs/screenshots/novel-library.png) |
 
-## Editor Options
+## Documentation
 
-Kiskadee has two editor layers:
+- [User Guide](docs/USER_GUIDE.md) - installation, narration, editor context, transfer, backup, and deletion workflows
+- [Troubleshooting](docs/TROUBLESHOOTING.md) - common setup, audio, AI, OneDrive, and phone-transfer problems
+- [v1.29.1 Release Notes](docs/RELEASE_NOTES_1.29.1.md) - highlights and upgrade notes
+- [Version History](VERSION.md) - complete changelog
+- [Third-Party Components](THIRD_PARTY_NOTICES.md) - bundled runtime and model information
 
-- `Editor cleanup before TTS`: fast offline cleanup. It does not rewrite the story. It fixes conservative text problems and records likely names in `editor_name_glossary_<novel>.txt`.
-- `Local AI editor before TTS`: starts the bundled local llama.cpp editor model and asks it to act strictly as a copy editor.
+## Safety And Privacy
 
-The local AI editor prompt tells the model to:
+Kiskadee does not send novel text or generated audio to an AI or speech cloud service. It does contact the chapter website selected by the user. Phone Transfer serves selected files through a tokenized plain-HTTP address on the local network; use it only on trusted Wi-Fi, treat the link and QR code as a bearer secret, and stop sharing when finished.
 
-- fix grammar, spelling, punctuation, spacing, awkward literal translation, and broken line-by-line wording
-- preserve plot, meaning, dialogue, character names, chapter order, and point of view
-- return only the edited passage
-- avoid summaries, explanations, censorship, or added scene details
+Whole-novel deletion is permanent. Kiskadee limits it to recognized direct novel folders, refuses real symbolic links and junctions, protects the novel currently being processed, shows the complete file/size scope, and asks twice before deleting. Keep unrelated files outside recognized novel folders.
 
-Kiskadee also validates AI editor output. If the edited text is empty, too short, too long, contains model commentary, or drops detected character names, Kiskadee rejects that AI output and continues with the non-AI cleaned text.
-
-For rough machine-translated novels, enable both editor options:
-
-```text
-Editor cleanup before TTS
-Local AI editor before TTS
-```
-
-The first pass normalizes the text and detects names. The second pass lets the local model improve grammar and wording before Piper reads it.
-
-## AI Editor Bundle
-
-The AI editor is fully local. Kiskadee does not need an OpenAI account, Ollama install, LM Studio install, or cloud service.
-
-The managed bundle uses:
-
-- Runtime: portable `llama-server.exe` from llama.cpp.
-- Default model: `qwen2.5-1.5b-instruct-q4_k_m.gguf`.
-
-If `Local AI editor before TTS` is enabled but the bundle is missing, Kiskadee logs the missing files and continues without AI editing. Use the `AI Bundle` button in `App Settings` to see the expected paths.
-
-## Phone Transfer
-
-Use `Phone Transfer` after audio files are generated.
-
-- Select files by title and batch size.
-- Scan the QR code from your phone while both devices are on the same Wi-Fi network.
-- Download the ZIP from the phone page.
-- After transfer, Kiskadee moves originals into `_phone_transfer_backup` instead of permanently deleting them.
-- Use `Restore Backup` if you need to move backed-up files back into the output folder.
-
-## Missing Audio Repair
-
-Use `Missing Audio` when files are missing from both the output folder and the phone-transfer backup.
-
-Kiskadee reads the audio manifest, lists missing chapters, and regenerates only the checked chapters.
+Use Kiskadee only with content you are permitted to access and convert. Respect website terms, copyright, and rate limits. The application does not bypass paywalls or access controls.
 
 ## Build From Source
 
@@ -137,20 +87,24 @@ Requirements:
 - Windows
 - .NET SDK compatible with `net10.0-windows`
 
-Run from source:
-
 ```powershell
+dotnet restore .\Kiskadee\Kiskadee.csproj
+dotnet build .\Kiskadee\Kiskadee.csproj -c Release
 dotnet run --project .\Kiskadee\Kiskadee.csproj
 ```
 
-Build a portable executable:
+Create a self-contained executable:
 
 ```powershell
 dotnet publish .\Kiskadee\Kiskadee.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 ```
 
-The repository intentionally does not track generated executables, Piper tools, llama.cpp runtime files, AI models, or release zips. Those belong in release assets, not Git.
+Generated executables, FFmpeg, optional speech/editor runtimes, models, and release archives are intentionally kept out of Git. The public full bundle includes FFmpeg and the local AI editor; Piper must be installed separately with a voice whose terms you accept.
 
-## Changelog
+## Project License
 
-See [VERSION.md](VERSION.md).
+This repository does not currently contain a project-level license. The published release is intended for people to download and use, but redistribution or modification rights for Kiskadee itself have not been granted. Contact the repository owner before redistributing Kiskadee or publishing a derivative. Third-party components remain governed by their own licenses and notices.
+
+## Getting Help
+
+Check [Troubleshooting](docs/TROUBLESHOOTING.md), then [open a GitHub issue](https://github.com/Kevin-Oudai/kiskadee/issues) with the Kiskadee version, the affected workflow, and the relevant error text. Remove private paths, URLs, and novel text before sharing logs.

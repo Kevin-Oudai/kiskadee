@@ -18,7 +18,12 @@ internal static class NovelTextEditor
         "Later", "Like", "Little", "Long", "Many", "Maybe", "More", "Most", "Much", "Never", "Next",
         "Nothing", "Once", "Only", "Other", "Outside", "Over", "Perhaps", "Really", "Several", "Since",
         "Still", "Such", "That", "Then", "There", "These", "They", "This", "Those", "Though", "Through",
-        "Under", "Until", "Upon", "Very", "When", "Where", "While", "With", "Without", "Would"
+        "Under", "Until", "Upon", "Very", "When", "Where", "While", "With", "Without", "Would",
+        "The", "And", "But", "For", "Nor", "Yet", "One", "Two", "Three", "All", "Any", "Both",
+        "Each", "Either", "Enough", "Everyone", "Everything", "Few", "Here", "Nobody", "None", "Now",
+        "Someone", "Something", "Somewhere", "Else", "Today", "Tomorrow", "Tonight", "Together",
+        "Who", "Whom", "Whose", "Why", "How", "Yes", "Yesterday", "You", "Your", "Our", "Ours",
+        "Them", "Their", "Theirs"
     };
 
     private static readonly IReadOnlyDictionary<string, string> CommonLowercaseFixes =

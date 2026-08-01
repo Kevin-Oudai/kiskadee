@@ -143,7 +143,21 @@ internal sealed class LocalAiEditorSession : IAsyncDisposable
         return builder.ToString();
     }
 
-    public async Task<AiEditorResult> EditAsync(string text, string chapterTitle, int chapterIndex, CancellationToken token)
+    public Task<AiEditorResult> EditAsync(
+        string text,
+        string chapterTitle,
+        int chapterIndex,
+        CancellationToken token)
+    {
+        return EditAsync(text, chapterTitle, chapterIndex, string.Empty, token);
+    }
+
+    public async Task<AiEditorResult> EditAsync(
+        string text,
+        string chapterTitle,
+        int chapterIndex,
+        string characterContext,
+        CancellationToken token)
     {
         var original = text ?? string.Empty;
         if (string.IsNullOrWhiteSpace(original))
@@ -158,8 +172,16 @@ internal sealed class LocalAiEditorSession : IAsyncDisposable
         for (var i = 0; i < chunks.Count; i++)
         {
             token.ThrowIfCancellationRequested();
-            var editedChunk = await EditChunkAsync(chunks[i], chapterTitle, chapterIndex, i + 1, chunks.Count, names, token);
-            var validation = ValidateEdit(chunks[i], editedChunk, names);
+            var editedChunk = await EditChunkAsync(
+                chunks[i],
+                chapterTitle,
+                chapterIndex,
+                i + 1,
+                chunks.Count,
+                names,
+                characterContext,
+                token);
+            var validation = ValidateEdit(chunks[i], editedChunk, names, characterContext);
             if (!validation.Accepted)
             {
                 return AiEditorResult.Rejected(original, validation.Reason);
@@ -169,7 +191,7 @@ internal sealed class LocalAiEditorSession : IAsyncDisposable
         }
 
         var edited = string.Join($"{Environment.NewLine}{Environment.NewLine}", editedChunks).Trim();
-        var finalValidation = ValidateEdit(original, edited, names);
+        var finalValidation = ValidateEdit(original, edited, names, characterContext);
         return finalValidation.Accepted
             ? AiEditorResult.CreateAccepted(edited, original.Length)
             : AiEditorResult.Rejected(original, finalValidation.Reason);
@@ -259,9 +281,17 @@ internal sealed class LocalAiEditorSession : IAsyncDisposable
         int chunkIndex,
         int chunkCount,
         IReadOnlyList<string> names,
+        string characterContext,
         CancellationToken token)
     {
-        var prompt = BuildPrompt(chunk, chapterTitle, chapterIndex, chunkIndex, chunkCount, names);
+        var prompt = BuildPrompt(
+            chunk,
+            chapterTitle,
+            chapterIndex,
+            chunkIndex,
+            chunkCount,
+            names,
+            characterContext);
         var request = new ChatCompletionRequest(
             _bundle.ModelName,
             [
@@ -293,6 +323,9 @@ internal sealed class LocalAiEditorSession : IAsyncDisposable
             "Your job is strictly copy editing.",
             "Fix grammar, spelling, punctuation, spacing, awkward literal translation, and broken line-by-line wording.",
             "Preserve the story, meaning, plot events, dialogue, character names, chapter order, and point of view.",
+            "Use the supplied novel character directory only as continuity reference.",
+            "Correct a clearly inconsistent gendered pronoun only when the directory provides high-confidence character evidence; never guess gender from a name.",
+            "If character evidence is unknown, conflicting, or irrelevant, preserve the source wording.",
             "Do not summarize, censor, add commentary, add scene details, remove dialogue, rename characters, or explain your work.",
             "Return only the edited passage."
         ]);
@@ -304,16 +337,23 @@ internal sealed class LocalAiEditorSession : IAsyncDisposable
         int chapterIndex,
         int chunkIndex,
         int chunkCount,
-        IReadOnlyList<string> names)
+        IReadOnlyList<string> names,
+        string characterContext)
     {
         var nameLine = names.Count == 0
             ? "No likely names detected. Preserve all proper nouns exactly as written."
             : string.Join(", ", names.Take(32));
+        var context = NormalizeCharacterContext(characterContext);
         return $"""
 Chapter title: {chapterTitle}
 Chapter number: {chapterIndex}
 Chunk: {chunkIndex} of {chunkCount}
 Likely character names to preserve exactly: {nameLine}
+
+Novel character directory (continuity reference; it may be incomplete):
+{context}
+
+Continuity rule: Fix he/she, him/her, or his/her only when a listed character has high-confidence evidence and the passage is clearly inconsistent. Never infer gender from a name. When uncertain, leave the passage unchanged.
 
 Edit only the passage between the markers. Return only the edited passage.
 
@@ -324,7 +364,32 @@ PASSAGE
 """;
     }
 
-    private static EditValidation ValidateEdit(string original, string edited, IReadOnlyList<string> names)
+    private static string NormalizeCharacterContext(string? value)
+    {
+        const int maxCharacters = 1800;
+        var normalized = Regex.Replace(
+                value ?? string.Empty,
+                @"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]",
+                " ",
+                RegexOptions.CultureInvariant)
+            .Replace("<<<PASSAGE", "PASSAGE", StringComparison.OrdinalIgnoreCase)
+            .Replace(">>>", string.Empty, StringComparison.Ordinal)
+            .Trim();
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return "No saved character context is available yet.";
+        }
+
+        return normalized.Length <= maxCharacters
+            ? normalized
+            : $"{normalized[..maxCharacters].TrimEnd()}\n[additional lower-priority characters omitted]";
+    }
+
+    private static EditValidation ValidateEdit(
+        string original,
+        string edited,
+        IReadOnlyList<string> names,
+        string characterContext)
     {
         if (string.IsNullOrWhiteSpace(edited))
         {
@@ -348,9 +413,105 @@ PASSAGE
                 && !edited.Contains(name, StringComparison.OrdinalIgnoreCase))
             .Take(5)
             .ToList();
-        return missingNames.Count == 0
-            ? EditValidation.CreateAccepted()
-            : EditValidation.Rejected($"model removed likely character name(s): {string.Join(", ", missingNames)}");
+        if (missingNames.Count > 0)
+        {
+            return EditValidation.Rejected(
+                $"model removed likely character name(s): {string.Join(", ", missingNames)}");
+        }
+
+        return ValidateGenderPronounChanges(original, edited, characterContext);
+    }
+
+    private static EditValidation ValidateGenderPronounChanges(
+        string original,
+        string edited,
+        string characterContext)
+    {
+        var originalCounts = CountGenderPronouns(original);
+        var editedCounts = CountGenderPronouns(edited);
+        if (originalCounts.SequenceEqual(editedCounts))
+        {
+            return EditValidation.CreateAccepted();
+        }
+
+        if (originalCounts.Sum() != editedCounts.Sum())
+        {
+            return EditValidation.Rejected(
+                "model changed the number of gendered pronouns without a safe one-for-one correction");
+        }
+
+        var eligibleGenders = ExtractEligibleCurrentGenders(characterContext);
+        if (eligibleGenders.Count == 0)
+        {
+            return EditValidation.Rejected(
+                "model changed gendered pronouns without a current high-confidence character");
+        }
+
+        string[] genders = ["male", "female", "nonbinary"];
+        for (var index = 0; index < genders.Length; index++)
+        {
+            if (editedCounts[index] > originalCounts[index]
+                && !eligibleGenders.Contains(genders[index]))
+            {
+                return EditValidation.Rejected(
+                    $"model introduced {genders[index]} pronouns without matching high-confidence character evidence");
+            }
+        }
+
+        return EditValidation.CreateAccepted();
+    }
+
+    private static int[] CountGenderPronouns(string text)
+    {
+        var counts = new int[3];
+        foreach (Match match in Regex.Matches(
+                     text ?? string.Empty,
+                     @"\b(?:he|him|his|himself|she|her|hers|herself|they|them|their|theirs|themself|themselves)\b",
+                     RegexOptions.CultureInvariant | RegexOptions.IgnoreCase))
+        {
+            switch (match.Value.ToLowerInvariant())
+            {
+                case "he":
+                case "him":
+                case "his":
+                case "himself":
+                    counts[0]++;
+                    break;
+                case "she":
+                case "her":
+                case "hers":
+                case "herself":
+                    counts[1]++;
+                    break;
+                default:
+                    counts[2]++;
+                    break;
+            }
+        }
+
+        return counts;
+    }
+
+    private static HashSet<string> ExtractEligibleCurrentGenders(string characterContext)
+    {
+        var eligible = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match match in Regex.Matches(
+                     characterContext ?? string.Empty,
+                     @"(?im)^-\s+.+?\s+(?:\u2014|-)\s+(?<gender>male|female|nonbinary)\s+\((?<confidence>\d+)%\s+confidence\).*?present\s+in\s+this\s+passage(?:;[^\r\n]*)?\s*$",
+                     RegexOptions.CultureInvariant))
+        {
+            if (int.TryParse(
+                    match.Groups["confidence"].Value,
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out var confidence)
+                && confidence >= 67)
+            {
+                eligible.Add(match.Groups["gender"].Value);
+            }
+        }
+
+        return eligible;
     }
 
     private static IEnumerable<string> SplitIntoChunks(string text, int maxCharacters)

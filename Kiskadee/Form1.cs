@@ -27,6 +27,7 @@ public partial class Form1 : Form
     private const string DefaultStartUrl = "https://slashrealm.com/novel/aranmtl/chapter-1/";
     private const string TextQueueFolderName = "tts-text-queue";
     private const string TransferBackupFolderName = "_phone_transfer_backup";
+    private const string NovelMarkerFileName = ".kiskadee-novel.json";
     private const string RootLogFileName = "Kiskadee.log";
     private static readonly TimeSpan StableFilePollDelay = TimeSpan.FromMilliseconds(150);
 
@@ -45,12 +46,15 @@ public partial class Form1 : Form
     private readonly AppSettingsStore _settingsStore = new(AppName);
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
+    private PhoneTransferForm? _phoneTransferForm;
+    private string? _activeNovelOutputPath;
     private volatile bool _paused;
     private int _activeSpeechJobs;
     private long _reservedSpeechBytes;
     private readonly object _speechBudgetGate = new();
     private readonly object _rootLogGate = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _outputFileLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<SpeechEngineKind, string> _voiceSelections = [];
 
     private ComboBox _urlBox = null!;
     private TextBox _outputBox = null!;
@@ -62,7 +66,10 @@ public partial class Form1 : Form
     private NumericUpDown _maxChaptersBox = null!;
     private CheckBox _autoAudioWorkersBox = null!;
     private NumericUpDown _audioWorkersBox = null!;
+    private ComboBox _speechEngineBox = null!;
     private ComboBox _voiceBox = null!;
+    private Label _rateLabel = null!;
+    private Label _speechHintLabel = null!;
     private CheckBox _resumeBox = null!;
     private CheckBox _preferMp3Box = null!;
     private CheckBox _skipNotesBox = null!;
@@ -73,12 +80,24 @@ public partial class Form1 : Form
     private Button _stopButton = null!;
     private Button _openOutputButton = null!;
     private Button _phoneTransferButton = null!;
+    private Button _manageNovelsButton = null!;
     private Button _missingChaptersButton = null!;
+    private Button _characterDirectoryButton = null!;
     private Label _statusLabel = null!;
     private Label _storageLabel = null!;
     private ProgressBar _progressBar = null!;
     private TextBox _logBox = null!;
+    private Panel _contentScrollHost = null!;
+    private TableLayoutPanel _contentBody = null!;
+    private Control _sourceCard = null!;
+    private Control _settingsArea = null!;
+    private Control _activityLogCard = null!;
+    private System.Windows.Forms.Timer? _activityLogAnimationTimer;
+    private bool _activityLogAtTop;
+    private bool _activityLogAnimationTargetAtTop;
+    private int _activityLogAnimationGeneration;
     private bool _promptedForOutputFolder;
+    private string _savedVoiceName = string.Empty;
 
     public Form1()
     {
@@ -89,6 +108,42 @@ public partial class Form1 : Form
         LoadUrlHistory();
         LoadVoices();
         Shown += (_, _) => PromptForDefaultOutputFolderIfMissing();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing
+            && _phoneTransferForm is { IsDisposed: false, HasActiveBackupAction: true })
+        {
+            MessageBox.Show(
+                this,
+                "Wait for the backup restore or deletion to finish before closing Kiskadee.",
+                "Backup Action In Progress",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            e.Cancel = true;
+            return;
+        }
+
+        if (e.CloseReason == CloseReason.UserClosing
+            && _phoneTransferForm is { IsDisposed: false, HasActiveTransfer: true })
+        {
+            var confirmation = MessageBox.Show(
+                this,
+                "A phone transfer is still active. Closing Kiskadee will stop ZIP preparation or the current download.\n\nStop the transfer and exit?",
+                "Stop Active Transfer?",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirmation != DialogResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
+        }
+
+        CancelActivityLogAnimation(resetScrollSpace: false);
+        SaveCurrentAppSettings();
+        base.OnFormClosing(e);
     }
 
     private void ConfigureHttpClient()
@@ -108,321 +163,613 @@ public partial class Form1 : Form
     private void BuildUi()
     {
         Text = $"Kiskadee v{AppVersion}";
-        MinimumSize = new Size(1180, 760);
-        Size = new Size(1280, 820);
+        MinimumSize = new Size(1080, 720);
+        Size = new Size(1380, 880);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Segoe UI", 9F);
+        Font = new Font("Segoe UI", 9.25F);
         Icon = AppLogo.CreateIcon();
-        BackColor = Color.FromArgb(244, 247, 249);
+        BackColor = Color.FromArgb(246, 247, 251);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
 
         var root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            Padding = new Padding(0),
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0),
+            Padding = new Padding(0)
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 252));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(root);
 
-        var header = new TableLayoutPanel
+        var sidebar = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            BackColor = Color.FromArgb(22, 52, 72),
-            ColumnCount = 3,
-            Padding = new Padding(28, 22, 28, 20)
-        };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 66));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 260));
-        root.Controls.Add(header, 0, 0);
-
-        var logoBox = new PictureBox
-        {
-            Dock = DockStyle.Fill,
-            Image = AppLogo.CreateBitmap(56),
-            SizeMode = PictureBoxSizeMode.Zoom,
-            Margin = new Padding(0, 0, 12, 0)
-        };
-        header.Controls.Add(logoBox, 0, 0);
-
-        var titleStack = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            RowCount = 2,
+            BackColor = Color.FromArgb(15, 25, 45),
             ColumnCount = 1,
-            BackColor = Color.Transparent
-        };
-        titleStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        titleStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        header.Controls.Add(titleStack, 1, 0);
-
-        titleStack.Controls.Add(new Label
-        {
-            Text = "Kiskadee",
-            Dock = DockStyle.Fill,
-            ForeColor = Color.White,
-            Font = new Font("Segoe UI Semibold", 20F, FontStyle.Bold),
-            TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true
-        }, 0, 0);
-        titleStack.Controls.Add(new Label
-        {
-            Text = "Scrape chapters, generate audio, and move files to your phone over Wi-Fi.",
-            Dock = DockStyle.Fill,
-            ForeColor = Color.FromArgb(191, 207, 216),
-            Font = new Font("Segoe UI", 10F),
-            TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true
-        }, 0, 1);
-
-        var headerStatus = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            RowCount = 2,
-            ColumnCount = 1,
-            BackColor = Color.Transparent,
-            Margin = new Padding(18, 4, 0, 0)
-        };
-        header.Controls.Add(headerStatus, 2, 0);
-        _statusLabel = new Label
-        {
-            Text = "Idle",
-            AutoSize = false,
-            Dock = DockStyle.Fill,
-            ForeColor = Color.White,
-            Font = new Font("Segoe UI Semibold", 10.5F, FontStyle.Bold),
-            TextAlign = ContentAlignment.BottomRight,
+            RowCount = 5,
+            Padding = new Padding(22, 24, 22, 18),
             Margin = new Padding(0)
         };
-        _storageLabel = new Label
-        {
-            Text = "Storage: checking...",
-            AutoSize = false,
-            Dock = DockStyle.Fill,
-            ForeColor = Color.FromArgb(191, 207, 216),
-            TextAlign = ContentAlignment.TopRight,
-            Margin = new Padding(0),
-            AutoEllipsis = true
-        };
-        headerStatus.Controls.Add(_statusLabel, 0, 0);
-        headerStatus.Controls.Add(_storageLabel, 0, 1);
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 82));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 212));
+        sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        root.Controls.Add(sidebar, 0, 0);
 
-        var content = new TableLayoutPanel
+        var brand = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
             RowCount = 1,
-            Padding = new Padding(20),
-            BackColor = Color.FromArgb(244, 247, 249)
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
         };
-        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 380));
-        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.Controls.Add(content, 0, 1);
-
-        var mainColumn = new TableLayoutPanel
+        brand.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54));
+        brand.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        brand.Controls.Add(new PictureBox
+        {
+            Dock = DockStyle.Fill,
+            Image = AppLogo.CreateBitmap(46),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            Margin = new Padding(0, 0, 10, 12)
+        }, 0, 0);
+        var brandCopy = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 2,
-            Margin = new Padding(0, 0, 16, 0)
+            BackColor = Color.Transparent
         };
-        mainColumn.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        mainColumn.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        content.Controls.Add(mainColumn, 0, 0);
+        brandCopy.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
+        brandCopy.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
+        brandCopy.Controls.Add(new Label
+        {
+            Text = "Kiskadee",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI Semibold", 16F, FontStyle.Bold),
+            TextAlign = ContentAlignment.BottomLeft,
+            Margin = new Padding(0)
+        }, 0, 0);
+        brandCopy.Controls.Add(new Label
+        {
+            Text = $"AUDIO STUDIO  •  v{AppVersion}",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(142, 164, 196),
+            Font = new Font("Segoe UI Semibold", 7.8F, FontStyle.Bold),
+            TextAlign = ContentAlignment.TopLeft,
+            Margin = new Padding(1, 2, 0, 0)
+        }, 0, 1);
+        brand.Controls.Add(brandCopy, 1, 0);
+        sidebar.Controls.Add(brand, 0, 0);
 
-        var sideColumn = new TableLayoutPanel
+        var statusCard = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.FromArgb(25, 39, 65),
+            ColumnCount = 1,
+            RowCount = 2,
+            Padding = new Padding(14, 12, 14, 10),
+            Margin = new Padding(0, 0, 0, 14)
+        };
+        _statusLabel = new Label
+        {
+            Text = "Idle",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(101, 218, 196),
+            Font = new Font("Segoe UI Semibold", 10F, FontStyle.Bold),
+            TextAlign = ContentAlignment.BottomLeft,
+            Margin = new Padding(0),
+            AutoEllipsis = true
+        };
+        _storageLabel = new Label
+        {
+            Text = "Storage: checking...",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(178, 192, 215),
+            TextAlign = ContentAlignment.TopLeft,
+            Margin = new Padding(0, 3, 0, 0),
+            AutoEllipsis = true
+        };
+        statusCard.Controls.Add(_statusLabel, 0, 0);
+        statusCard.Controls.Add(_storageLabel, 0, 1);
+        sidebar.Controls.Add(statusCard, 0, 1);
+
+        var workflow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 5,
+            BackColor = Color.Transparent,
+            Padding = new Padding(2, 16, 0, 0)
+        };
+        workflow.Controls.Add(new Label
+        {
+            Text = "CREATE AUDIO",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(116, 139, 172),
+            Font = new Font("Segoe UI Semibold", 8F, FontStyle.Bold),
+            Margin = new Padding(0, 0, 0, 12)
+        }, 0, 0);
+        workflow.Controls.Add(CreateWorkflowLabel("1", "Choose source & folder"), 0, 1);
+        workflow.Controls.Add(CreateWorkflowLabel("2", "Pick narration settings"), 0, 2);
+        workflow.Controls.Add(CreateWorkflowLabel("3", "Start and monitor"), 0, 3);
+        workflow.Controls.Add(new Label
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            Text = "Audio is generated locally. Your novel text and voice output stay on this computer.",
+            ForeColor = Color.FromArgb(138, 157, 185),
+            MaximumSize = new Size(194, 0),
+            Margin = new Padding(0, 22, 0, 0)
+        }, 0, 4);
+        sidebar.Controls.Add(workflow, 0, 2);
+
+        var libraryActions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0),
+            Padding = new Padding(0, 6, 0, 0)
+        };
+        _phoneTransferButton = new Button { Text = "Phone Transfer", Width = 208, Height = 40 };
+        _manageNovelsButton = new Button { Text = "Manage Novels", Width = 208, Height = 40 };
+        _openOutputButton = new Button { Text = "Open Audio Folder", Width = 208, Height = 40 };
+        _missingChaptersButton = new Button { Text = "Repair Missing Audio", Width = 208, Height = 40 };
+        StyleButton(_phoneTransferButton, ButtonKind.Navigation);
+        StyleButton(_manageNovelsButton, ButtonKind.Navigation);
+        StyleButton(_openOutputButton, ButtonKind.Navigation);
+        StyleButton(_missingChaptersButton, ButtonKind.Navigation);
+        _phoneTransferButton.Click += (_, _) => OpenPhoneTransfer();
+        _manageNovelsButton.Click += (_, _) => OpenNovelLibrary();
+        _openOutputButton.Click += (_, _) => OpenOutputFolder();
+        _missingChaptersButton.Click += async (_, _) => await ShowMissingAudioAsync();
+        libraryActions.Controls.AddRange([_phoneTransferButton, _manageNovelsButton, _openOutputButton, _missingChaptersButton]);
+        sidebar.Controls.Add(libraryActions, 0, 3);
+        sidebar.Controls.Add(new Label
+        {
+            Text = "LOCAL • PRIVATE • OFFLINE SPEECH",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(101, 121, 151),
+            Font = new Font("Segoe UI Semibold", 7.5F, FontStyle.Bold),
+            TextAlign = ContentAlignment.BottomLeft
+        }, 0, 4);
+
+        var workspace = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            BackColor = Color.FromArgb(246, 247, 251),
+            Padding = new Padding(0),
+            Margin = new Padding(0)
+        };
+        workspace.RowStyles.Add(new RowStyle(SizeType.Absolute, 94));
+        workspace.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        workspace.RowStyles.Add(new RowStyle(SizeType.Absolute, 82));
+        root.Controls.Add(workspace, 1, 0);
+
+        var pageHeader = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Padding = new Padding(30, 20, 30, 12),
+            BackColor = Color.FromArgb(246, 247, 251),
+            Margin = new Padding(0)
+        };
+        pageHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        pageHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var pageCopy = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = Color.Transparent
+        };
+        pageCopy.Controls.Add(new Label
+        {
+            Text = "Create audiobook chapters",
+            AutoSize = true,
+            Font = new Font("Segoe UI Semibold", 19F, FontStyle.Bold),
+            ForeColor = Color.FromArgb(25, 34, 51),
+            Margin = new Padding(0)
+        }, 0, 0);
+        pageCopy.Controls.Add(new Label
+        {
+            Text = "Paste a chapter link, choose a voice, and Kiskadee handles the rest.",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(101, 111, 130),
+            Font = new Font("Segoe UI", 9.5F),
+            Margin = new Padding(1, 4, 0, 0)
+        }, 0, 1);
+        pageHeader.Controls.Add(pageCopy, 0, 0);
+        var engineBadge = new Label
+        {
+            Text = "SPEECH ENGINE",
+            AutoSize = true,
+            BackColor = Color.FromArgb(224, 246, 241),
+            ForeColor = Color.FromArgb(10, 113, 97),
+            Font = new Font("Segoe UI Semibold", 8F, FontStyle.Bold),
+            Padding = new Padding(12, 8, 12, 8),
+            Margin = new Padding(12, 8, 0, 0)
+        };
+        pageHeader.Controls.Add(engineBadge, 1, 0);
+        workspace.Controls.Add(pageHeader, 0, 0);
+
+        var scrollHost = new BufferedScrollPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = true,
+            BackColor = Color.FromArgb(246, 247, 251),
+            Padding = new Padding(30, 0, 30, 20),
+            Margin = new Padding(0)
+        };
+        _contentScrollHost = scrollHost;
+        workspace.Controls.Add(scrollHost, 0, 1);
+        var body = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 3,
-            Margin = new Padding(0)
+            BackColor = Color.Transparent,
+            Margin = new Padding(0),
+            Padding = new Padding(0)
         };
-        sideColumn.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        sideColumn.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        sideColumn.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _contentBody = body;
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        body.RowStyles.Add(new RowStyle(SizeType.Absolute, 230));
+        scrollHost.Controls.Add(body);
 
-        var sideHost = new Panel
-        {
-            Dock = DockStyle.Fill,
-            AutoScroll = true,
-            BackColor = Color.FromArgb(244, 247, 249),
-            Margin = new Padding(0)
-        };
-        sideHost.Controls.Add(sideColumn);
-        content.Controls.Add(sideHost, 1, 0);
-
-        var sourceGrid = CreateSection(mainColumn, "Source", "Starting chapter", row: 0, columnCount: 3);
-        sourceGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
+        var sourceGrid = CreateCard(body, "1  Source & destination", "Where the novel starts and where finished audio is stored", 0, 0, 4);
+        _sourceCard = sourceGrid.Parent!.Parent!;
         sourceGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        sourceGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
+        sourceGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 126));
+        sourceGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 126));
+        sourceGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
         sourceGrid.Controls.Add(CreateFieldLabel("Start chapter URL"), 0, 0);
+        sourceGrid.SetColumnSpan(sourceGrid.GetControlFromPosition(0, 0)!, 4);
         _urlBox = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDown,
             AutoCompleteMode = AutoCompleteMode.SuggestAppend,
             AutoCompleteSource = AutoCompleteSource.ListItems,
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
-            Margin = new Padding(0, 3, 8, 8),
-            Text = DefaultStartUrl
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 4, 0, 12),
+            Text = DefaultStartUrl,
+            AccessibleName = "Start chapter URL"
         };
-        sourceGrid.Controls.Add(_urlBox, 1, 0);
-        sourceGrid.SetColumnSpan(_urlBox, 2);
-
-        var logPanel = CreateLogPanel(mainColumn, row: 1);
-
-        var appSettingsGrid = CreateSection(sideColumn, "App Settings", "Saved defaults used across runs", row: 0, columnCount: 1);
-        appSettingsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        appSettingsGrid.Controls.Add(CreateFieldLabel("Default output folder"), 0, 0);
+        sourceGrid.Controls.Add(_urlBox, 0, 1);
+        sourceGrid.SetColumnSpan(_urlBox, 4);
+        sourceGrid.Controls.Add(CreateFieldLabel("Audio output folder"), 0, 2);
+        sourceGrid.SetColumnSpan(sourceGrid.GetControlFromPosition(0, 2)!, 4);
         _outputBox = new TextBox
         {
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
-            Margin = new Padding(0, 3, 0, 8),
-            PlaceholderText = "Choose a base folder for generated audio"
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 4, 12, 0),
+            PlaceholderText = "Choose a base folder for generated audio",
+            AccessibleName = "Audio output folder"
         };
-        appSettingsGrid.Controls.Add(_outputBox, 0, 1);
+        _outputBox.TextChanged += (_, _) => UpdateStorageLabel();
+        sourceGrid.Controls.Add(_outputBox, 0, 3);
+        var browseFolderButton = new Button { Text = "Browse", Dock = DockStyle.Fill, Height = 32, Margin = new Padding(0, 3, 8, 0) };
+        var saveDefaultFolderButton = new Button { Text = "Save default", Dock = DockStyle.Fill, Height = 32, Margin = new Padding(0, 3, 8, 0) };
+        var clearDefaultFolderButton = new Button { Text = "Clear", Dock = DockStyle.Fill, Height = 32, Margin = new Padding(0, 3, 0, 0) };
+        StyleButton(browseFolderButton, ButtonKind.Secondary);
+        StyleButton(saveDefaultFolderButton, ButtonKind.Secondary);
+        StyleButton(clearDefaultFolderButton, ButtonKind.Secondary);
+        browseFolderButton.Click += (_, _) => ChooseDefaultOutputFolderFromSettings();
+        saveDefaultFolderButton.Click += (_, _) => SaveCurrentOutputFolderAsDefault();
+        clearDefaultFolderButton.Click += (_, _) => ClearDefaultOutputFolder();
+        sourceGrid.Controls.Add(browseFolderButton, 1, 3);
+        sourceGrid.Controls.Add(saveDefaultFolderButton, 2, 3);
+        sourceGrid.Controls.Add(clearDefaultFolderButton, 3, 3);
 
-        var outputButtons = new FlowLayoutPanel
+        var settingsArea = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            WrapContents = true,
-            BackColor = Color.White,
-            Margin = new Padding(0)
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 0, 0, 14)
         };
-        var setDefaultFolderButton = new Button { Text = "Set Folder", Width = 104, Height = 28 };
-        var saveDefaultFolderButton = new Button { Text = "Save Current", Width = 104, Height = 28 };
-        var clearDefaultFolderButton = new Button { Text = "Clear", Width = 104, Height = 28 };
-        var aiBundleButton = new Button { Text = "AI Bundle", Width = 104, Height = 28 };
-        StyleButton(setDefaultFolderButton, ButtonKind.Secondary);
-        StyleButton(saveDefaultFolderButton, ButtonKind.Secondary);
-        StyleButton(clearDefaultFolderButton, ButtonKind.Secondary);
-        StyleButton(aiBundleButton, ButtonKind.Secondary);
-        setDefaultFolderButton.Click += (_, _) => ChooseDefaultOutputFolderFromSettings();
-        saveDefaultFolderButton.Click += (_, _) => SaveCurrentOutputFolderAsDefault();
-        clearDefaultFolderButton.Click += (_, _) => ClearDefaultOutputFolder();
-        aiBundleButton.Click += (_, _) => ShowAiEditorBundleStatus();
-        outputButtons.Controls.AddRange([setDefaultFolderButton, saveDefaultFolderButton, clearDefaultFolderButton, aiBundleButton]);
-        appSettingsGrid.Controls.Add(outputButtons, 0, 2);
+        _settingsArea = settingsArea;
+        settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        body.Controls.Add(settingsArea, 0, 1);
 
-        var settingsGrid = CreateSection(sideColumn, "Run Settings", "Voice, chapter range, pacing, and MP3 output", row: 1, columnCount: 2);
-        settingsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132));
-        settingsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var speechGrid = CreateCard(settingsArea, "2  Narration", "Fast Windows speech is recommended for clear, dependable reading", 0, 0, 2);
+        speechGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128));
+        speechGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        speechGrid.Controls.Add(CreateFieldLabel("Speech engine"), 0, 0);
+        _speechEngineBox = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 3, 0, 8),
+            AccessibleName = "Speech engine"
+        };
+        _speechEngineBox.Items.AddRange(
+        [
+            new SpeechEngineOption(SpeechEngineKind.Windows, "Windows TTS — fast & clear"),
+            new SpeechEngineOption(SpeechEngineKind.Piper, "Piper neural — optional")
+        ]);
+        speechGrid.Controls.Add(_speechEngineBox, 1, 0);
+        speechGrid.Controls.Add(CreateFieldLabel("Voice"), 0, 1);
+        _voiceBox = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 3, 0, 8),
+            AccessibleName = "Narrator voice"
+        };
+        speechGrid.Controls.Add(_voiceBox, 1, 1);
+        _rateLabel = CreateFieldLabel("Speaking rate");
+        speechGrid.Controls.Add(_rateLabel, 0, 2);
+        _rateBox = AddNumberValue(speechGrid, -10, 10, 0, 1, 2);
+        _rateBox.AccessibleName = "Narration speed";
+        _volumeBox = AddNumber(speechGrid, "MP3 volume", 1, 100, 100, 0, 3);
+        speechGrid.Controls.Add(CreateFieldLabel("Output format"), 0, 4);
+        speechGrid.Controls.Add(new Label
+        {
+            Text = "MP3  •  phone-ready",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            ForeColor = Color.FromArgb(25, 125, 108),
+            Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold),
+            Margin = new Padding(0, 7, 0, 6)
+        }, 1, 4);
+        _speechHintLabel = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(430, 0),
+            ForeColor = Color.FromArgb(100, 111, 130),
+            Margin = new Padding(0, 8, 0, 0)
+        };
+        speechGrid.Controls.Add(_speechHintLabel, 0, 5);
+        speechGrid.SetColumnSpan(_speechHintLabel, 2);
 
-        settingsGrid.Controls.Add(CreateFieldLabel("Piper voice"), 0, 0);
-        _voiceBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 3, 0, 8) };
-        settingsGrid.Controls.Add(_voiceBox, 1, 0);
-
-        _startIndexBox = AddNumber(settingsGrid, "Start #", 1, 99999, 1, 0, 1);
-        _maxChaptersBox = AddNumber(settingsGrid, "Max chapters", 0, 99999, 0, 0, 2);
-        _minDelayBox = AddNumber(settingsGrid, "Min delay sec", 0, 3600, 60, 0, 3);
-        _maxDelayBox = AddNumber(settingsGrid, "Max delay sec", 0, 3600, 300, 0, 4);
-        _rateBox = AddNumber(settingsGrid, "Piper speed", -10, 10, 4, 0, 5);
-        _volumeBox = AddNumber(settingsGrid, "MP3 volume %", 1, 100, 100, 0, 6);
-
-        _autoAudioWorkersBox = new CheckBox { Text = "Auto audio workers", Checked = true, AutoSize = true, Margin = new Padding(0, 9, 0, 3) };
+        var runGrid = CreateCard(settingsArea, "3  Chapters & processing", "Choose the range, pacing, and optional text cleanup", 0, 1, 2);
+        runGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+        runGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _startIndexBox = AddNumber(runGrid, "Start chapter #", 1, 99999, 1, 0, 0);
+        _maxChaptersBox = AddNumber(runGrid, "Chapter limit", 0, 99999, 0, 0, 1);
+        _minDelayBox = AddNumber(runGrid, "Minimum delay (sec)", 0, 3600, 60, 0, 2);
+        _maxDelayBox = AddNumber(runGrid, "Maximum delay (sec)", 0, 3600, 300, 0, 3);
+        _autoAudioWorkersBox = new CheckBox { Text = "Choose MP3 workers automatically", Checked = true, AutoSize = true, Margin = new Padding(0, 7, 0, 3) };
         _autoAudioWorkersBox.CheckedChanged += (_, _) => UpdateAudioWorkerControls();
-        settingsGrid.Controls.Add(_autoAudioWorkersBox, 0, 7);
-        settingsGrid.SetColumnSpan(_autoAudioWorkersBox, 2);
-
-        _audioWorkersBox = AddNumber(settingsGrid, "MP3 workers", ManualMinAudioWorkers, ManualMaxAudioWorkers, CalculateAutoAudioWorkerCount(), 0, 8);
-
+        runGrid.Controls.Add(_autoAudioWorkersBox, 0, 4);
+        runGrid.SetColumnSpan(_autoAudioWorkersBox, 2);
+        _audioWorkersBox = AddNumber(runGrid, "MP3 workers", ManualMinAudioWorkers, ManualMaxAudioWorkers, CalculateAutoAudioWorkerCount(), 0, 5);
         _resumeBox = new CheckBox { Text = "Resume saved progress", Checked = true, AutoSize = true, Margin = new Padding(0, 9, 0, 3) };
-        _preferMp3Box = new CheckBox { Text = "MP3 via ffmpeg", Checked = true, Enabled = false, AutoSize = true, Margin = new Padding(0, 2, 0, 3) };
-        _skipNotesBox = new CheckBox { Text = "Skip likely translator notes", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
-        _editorCleanupBox = new CheckBox { Text = "Editor cleanup before TTS", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
-        _localAiEditorBox = new CheckBox { Text = "Local AI editor before TTS", Checked = false, AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
-        settingsGrid.Controls.Add(_resumeBox, 0, 9);
-        settingsGrid.SetColumnSpan(_resumeBox, 2);
-        settingsGrid.Controls.Add(_preferMp3Box, 0, 10);
-        settingsGrid.SetColumnSpan(_preferMp3Box, 2);
-        settingsGrid.Controls.Add(_skipNotesBox, 0, 11);
-        settingsGrid.SetColumnSpan(_skipNotesBox, 2);
-        settingsGrid.Controls.Add(_editorCleanupBox, 0, 12);
-        settingsGrid.SetColumnSpan(_editorCleanupBox, 2);
-        settingsGrid.Controls.Add(_localAiEditorBox, 0, 13);
-        settingsGrid.SetColumnSpan(_localAiEditorBox, 2);
+        _preferMp3Box = new CheckBox { Checked = true, Visible = false };
+        _skipNotesBox = new CheckBox { Text = "Skip likely translator notes", Checked = false, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
+        _editorCleanupBox = new CheckBox { Text = "Conservative editor cleanup", Checked = false, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
+        _localAiEditorBox = new CheckBox { Text = "Local AI copy editor (slow)", Checked = false, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
+        runGrid.Controls.Add(_resumeBox, 0, 6);
+        runGrid.SetColumnSpan(_resumeBox, 2);
+        runGrid.Controls.Add(_skipNotesBox, 0, 7);
+        runGrid.SetColumnSpan(_skipNotesBox, 2);
+        runGrid.Controls.Add(_editorCleanupBox, 0, 8);
+        runGrid.SetColumnSpan(_editorCleanupBox, 2);
+        var aiRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 0),
+            BackColor = Color.White
+        };
+        var aiBundleButton = new Button { Text = "Check AI files", Width = 112, Height = 28, Margin = new Padding(12, 0, 0, 0) };
+        _characterDirectoryButton = new Button { Text = "Character list", Width = 112, Height = 28, Margin = new Padding(8, 0, 0, 0) };
+        StyleButton(aiBundleButton, ButtonKind.Secondary);
+        StyleButton(_characterDirectoryButton, ButtonKind.Secondary);
+        aiBundleButton.Click += (_, _) => ShowAiEditorBundleStatus();
+        _characterDirectoryButton.Click += (_, _) => OpenCharacterDirectory();
+        aiRow.Controls.Add(_localAiEditorBox);
+        aiRow.Controls.Add(aiBundleButton);
+        aiRow.Controls.Add(_characterDirectoryButton);
+        runGrid.Controls.Add(aiRow, 0, 9);
+        runGrid.SetColumnSpan(aiRow, 2);
 
-        var actionsPanel = CreateActionsPanel(sideColumn, row: 2);
-        _startButton = new Button { Text = "Start", Width = 332, Height = 40 };
-        _pauseButton = new Button { Text = "Pause", Width = 160, Height = 36, Enabled = false };
-        _stopButton = new Button { Text = "Stop", Width = 160, Height = 36, Enabled = false };
-        _openOutputButton = new Button { Text = "Open Output", Width = 160, Height = 36 };
-        _phoneTransferButton = new Button { Text = "Phone Transfer", Width = 160, Height = 36 };
-        _missingChaptersButton = new Button { Text = "Missing Audio", Width = 332, Height = 36 };
-        StyleButton(_startButton, ButtonKind.Primary);
-        StyleButton(_pauseButton, ButtonKind.Secondary);
-        StyleButton(_stopButton, ButtonKind.Danger);
-        StyleButton(_openOutputButton, ButtonKind.Secondary);
-        StyleButton(_phoneTransferButton, ButtonKind.Secondary);
-        StyleButton(_missingChaptersButton, ButtonKind.Secondary);
-        _progressBar = new ProgressBar { Width = 332, Height = 16, Visible = false, Margin = new Padding(0, 8, 0, 0) };
-        _startButton.Click += async (_, _) => await StartRunAsync();
-        _pauseButton.Click += (_, _) => TogglePause();
-        _stopButton.Click += (_, _) => StopRun();
-        _openOutputButton.Click += (_, _) => OpenOutputFolder();
-        _phoneTransferButton.Click += (_, _) => OpenPhoneTransfer();
-        _missingChaptersButton.Click += async (_, _) => await ShowMissingAudioAsync();
-        actionsPanel.Controls.AddRange([_startButton, _pauseButton, _stopButton, _phoneTransferButton, _openOutputButton, _missingChaptersButton, _progressBar]);
+        var speechCard = speechGrid.Parent!.Parent!;
+        var runCard = runGrid.Parent!.Parent!;
+        bool? settingsAreStacked = null;
+        void UpdateSettingsCardLayout()
+        {
+            var scaledBreakpoint = (int)Math.Ceiling(1000 * DeviceDpi / 96.0);
+            var stackCards = scrollHost.ClientSize.Width < scaledBreakpoint;
+            if (settingsAreStacked == stackCards)
+            {
+                return;
+            }
+
+            settingsAreStacked = stackCards;
+            settingsArea.SuspendLayout();
+            if (stackCards)
+            {
+                settingsArea.RowCount = 2;
+                settingsArea.SetCellPosition(speechCard, new TableLayoutPanelCellPosition(0, 0));
+                settingsArea.SetCellPosition(runCard, new TableLayoutPanelCellPosition(0, 1));
+                settingsArea.ColumnCount = 1;
+                settingsArea.ColumnStyles.Clear();
+                settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                settingsArea.RowStyles.Clear();
+                settingsArea.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                settingsArea.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                speechCard.Margin = new Padding(0, 0, 0, 14);
+                runCard.Margin = new Padding(0, 0, 0, 14);
+            }
+            else
+            {
+                settingsArea.ColumnCount = 2;
+                settingsArea.RowCount = 1;
+                settingsArea.SetCellPosition(speechCard, new TableLayoutPanelCellPosition(0, 0));
+                settingsArea.SetCellPosition(runCard, new TableLayoutPanelCellPosition(1, 0));
+                settingsArea.ColumnStyles.Clear();
+                settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                settingsArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                settingsArea.RowStyles.Clear();
+                settingsArea.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                speechCard.Margin = new Padding(0, 0, 7, 14);
+                runCard.Margin = new Padding(7, 0, 0, 14);
+            }
+
+            settingsArea.ResumeLayout(performLayout: true);
+        }
+
+        scrollHost.SizeChanged += (_, _) => UpdateSettingsCardLayout();
+        UpdateSettingsCardLayout();
+
+        var logGrid = CreateCard(body, "Activity log", "Current work, warnings, and conversion timing", 2, 0, 1);
+        _activityLogCard = logGrid.Parent!.Parent!;
         _logBox = new TextBox
         {
             Dock = DockStyle.Fill,
             Multiline = true,
             ScrollBars = ScrollBars.Vertical,
             ReadOnly = true,
-            Font = new Font(FontFamily.GenericMonospace, 9),
-            BackColor = Color.FromArgb(17, 24, 30),
-            ForeColor = Color.FromArgb(223, 232, 236),
+            Font = new Font("Cascadia Mono", 8.75F),
+            BackColor = Color.FromArgb(20, 28, 43),
+            ForeColor = Color.FromArgb(218, 226, 239),
             BorderStyle = BorderStyle.None,
+            Margin = new Padding(0),
+            AccessibleName = "Activity log"
+        };
+        logGrid.Dock = DockStyle.Fill;
+        logGrid.Controls.Add(_logBox, 0, 0);
+
+        var commandBar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 5,
+            RowCount = 1,
+            Padding = new Padding(30, 14, 30, 14),
+            BackColor = Color.White,
             Margin = new Padding(0)
         };
-        logPanel.Controls.Add(_logBox);
+        commandBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 176));
+        commandBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+        commandBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+        commandBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        commandBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+        _startButton = new Button { Text = "Start creating audio", Dock = DockStyle.Fill, Height = 48, Margin = new Padding(0, 0, 10, 0) };
+        _pauseButton = new Button { Text = "Pause", Dock = DockStyle.Fill, Height = 48, Enabled = false, Margin = new Padding(0, 0, 10, 0) };
+        _stopButton = new Button { Text = "Stop", Dock = DockStyle.Fill, Height = 48, Enabled = false, Margin = new Padding(0, 0, 10, 0) };
+        StyleButton(_startButton, ButtonKind.Primary);
+        StyleButton(_pauseButton, ButtonKind.Secondary);
+        StyleButton(_stopButton, ButtonKind.Danger);
+        _startButton.Click += async (_, _) => await StartRunAsync();
+        _pauseButton.Click += (_, _) => TogglePause();
+        _stopButton.Click += (_, _) => StopRun();
+        _progressBar = new ProgressBar
+        {
+            Dock = DockStyle.Fill,
+            Height = 12,
+            Visible = false,
+            Margin = new Padding(20, 18, 0, 18),
+            Style = ProgressBarStyle.Marquee,
+            MarqueeAnimationSpeed = 28
+        };
+        commandBar.Controls.Add(_startButton, 0, 0);
+        commandBar.Controls.Add(_pauseButton, 1, 0);
+        commandBar.Controls.Add(_stopButton, 2, 0);
+        commandBar.Controls.Add(_progressBar, 3, 0);
+        commandBar.Controls.Add(new Label
+        {
+            Text = "Progress is saved after each completed chapter.",
+            Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(104, 115, 134),
+            TextAlign = ContentAlignment.MiddleRight,
+            AutoEllipsis = true
+        }, 4, 0);
+        workspace.Controls.Add(commandBar, 0, 2);
+
+        _speechEngineBox.SelectedIndexChanged += (_, _) =>
+        {
+            LoadVoices();
+            UpdateSpeechEngineUi();
+            engineBadge.Text = ((_speechEngineBox.SelectedItem as SpeechEngineOption)?.Kind ?? SpeechEngineKind.Windows)
+                == SpeechEngineKind.Windows
+                ? "WINDOWS TTS  •  FAST"
+                : "PIPER  •  NEURAL";
+        };
+        _voiceBox.SelectedIndexChanged += (_, _) =>
+        {
+            if (_voiceBox.SelectedItem is VoiceOption voice)
+            {
+                _voiceSelections[voice.Engine] = voice.Id;
+            }
+        };
+        var toolTip = new ToolTip(components);
+        toolTip.SetToolTip(_speechEngineBox, "Windows TTS is fastest and avoids neural babbling. Piper remains available if you prefer it.");
+        toolTip.SetToolTip(_maxChaptersBox, "Use 0 to continue until the site has no next chapter.");
+        toolTip.SetToolTip(_audioWorkersBox, "Workers convert completed WAV files to MP3; speech itself uses one queue.");
+        AcceptButton = _startButton;
         UpdateStorageLabel();
     }
 
     private static NumericUpDown AddNumber(TableLayoutPanel panel, string label, int min, int max, int value, int column, int row)
     {
         panel.Controls.Add(CreateFieldLabel(label), column, row);
+        var box = AddNumberValue(panel, min, max, value, column + 1, row);
+        box.AccessibleName = label;
+        return box;
+    }
+
+    private static NumericUpDown AddNumberValue(TableLayoutPanel panel, int min, int max, int value, int column, int row)
+    {
         var box = new NumericUpDown
         {
             Minimum = min,
             Maximum = max,
             Value = value,
-            Width = 110,
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
-            Margin = new Padding(0, 3, 0, 7)
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 3, 0, 7),
+            ThousandsSeparator = true
         };
-        panel.Controls.Add(box, column + 1, row);
+        panel.Controls.Add(box, column, row);
         return box;
     }
 
-    private static TableLayoutPanel CreateSection(TableLayoutPanel parent, string title, string subtitle, int row, int columnCount)
+    private static TableLayoutPanel CreateCard(TableLayoutPanel parent, string title, string subtitle, int row, int column, int columnCount)
     {
-        var panel = new Panel
+        var card = new Panel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = Color.White,
-            Padding = new Padding(14, 12, 14, 14),
-            Margin = new Padding(0, 0, 0, 12)
+            Padding = new Padding(18, 16, 18, 18),
+            Margin = column == 0 && parent.ColumnCount > 1
+                ? new Padding(0, 0, 7, 14)
+                : column > 0 ? new Padding(7, 0, 0, 14) : new Padding(0, 0, 0, 14),
+            BorderStyle = BorderStyle.FixedSingle
         };
-        parent.Controls.Add(panel, 0, row);
-
+        parent.Controls.Add(card, column, row);
         var shell = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 2,
             BackColor = Color.White
         };
-        panel.Controls.Add(shell);
-
+        card.Controls.Add(shell);
         var heading = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -435,23 +782,24 @@ public partial class Form1 : Form
         {
             Text = title,
             AutoSize = true,
-            Font = new Font("Segoe UI Semibold", 10.5F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(22, 52, 72),
-            Margin = new Padding(0)
+            Font = new Font("Segoe UI Semibold", 11F, FontStyle.Bold),
+            ForeColor = Color.FromArgb(28, 38, 56),
+            Margin = new Padding(0),
+            UseMnemonic = false
         }, 0, 0);
         heading.Controls.Add(new Label
         {
             Text = subtitle,
             AutoSize = true,
-            ForeColor = Color.FromArgb(92, 108, 119),
+            ForeColor = Color.FromArgb(103, 113, 132),
             Margin = new Padding(0, 2, 0, 0)
         }, 0, 1);
         shell.Controls.Add(heading, 0, 0);
-
         var grid = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = columnCount,
             BackColor = Color.White
         };
@@ -459,43 +807,38 @@ public partial class Form1 : Form
         return grid;
     }
 
-    private static FlowLayoutPanel CreateActionsPanel(TableLayoutPanel parent, int row)
+    private static Control CreateWorkflowLabel(string number, string text)
     {
-        var card = new Panel
+        var row = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            AutoSize = false,
-            Height = 202,
-            BackColor = Color.White,
-            Padding = new Padding(14),
+            AutoSize = true,
+            ColumnCount = 2,
+            BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, 12)
         };
-        parent.Controls.Add(card, 0, row);
-
-        var panel = new FlowLayoutPanel
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        row.Controls.Add(new Label
         {
-            Dock = DockStyle.Fill,
+            Text = number,
             AutoSize = false,
-            WrapContents = true,
-            BackColor = Color.White,
-            Padding = new Padding(0),
-            Margin = new Padding(0)
-        };
-        card.Controls.Add(panel);
-        return panel;
-    }
-
-    private static Panel CreateLogPanel(TableLayoutPanel parent, int row)
-    {
-        var panel = new Panel
+            Size = new Size(24, 24),
+            BackColor = Color.FromArgb(37, 184, 157),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI Semibold", 8F, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Margin = new Padding(0, 0, 6, 0)
+        }, 0, 0);
+        row.Controls.Add(new Label
         {
-            Dock = DockStyle.Fill,
-            BackColor = Color.White,
-            Padding = new Padding(1),
-            Margin = new Padding(0)
-        };
-        parent.Controls.Add(panel, 0, row);
-        return panel;
+            Text = text,
+            AutoSize = true,
+            ForeColor = Color.FromArgb(211, 220, 235),
+            Font = new Font("Segoe UI", 9.25F),
+            Margin = new Padding(0, 3, 0, 0)
+        }, 1, 0);
+        return row;
     }
 
     private static Label CreateFieldLabel(string text)
@@ -505,7 +848,8 @@ public partial class Form1 : Form
             Text = text,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
-            ForeColor = Color.FromArgb(54, 69, 79),
+            ForeColor = Color.FromArgb(63, 73, 92),
+            Font = new Font("Segoe UI Semibold", 8.75F, FontStyle.Bold),
             Margin = new Padding(0, 7, 8, 6)
         };
     }
@@ -515,40 +859,98 @@ public partial class Form1 : Form
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderSize = 1;
         button.Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold);
-        button.Margin = new Padding(0, 0, 8, 6);
         button.UseVisualStyleBackColor = false;
+        button.Cursor = Cursors.Hand;
 
         switch (kind)
         {
             case ButtonKind.Primary:
-                button.BackColor = Color.FromArgb(18, 132, 121);
+                button.BackColor = Color.FromArgb(18, 145, 123);
                 button.ForeColor = Color.White;
-                button.FlatAppearance.BorderColor = Color.FromArgb(18, 132, 121);
+                button.FlatAppearance.BorderColor = Color.FromArgb(18, 145, 123);
+                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(14, 126, 106);
                 break;
             case ButtonKind.Danger:
-                button.BackColor = Color.FromArgb(174, 64, 67);
-                button.ForeColor = Color.White;
-                button.FlatAppearance.BorderColor = Color.FromArgb(174, 64, 67);
+                button.BackColor = Color.White;
+                button.ForeColor = Color.FromArgb(180, 59, 66);
+                button.FlatAppearance.BorderColor = Color.FromArgb(225, 174, 178);
+                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(253, 240, 241);
+                break;
+            case ButtonKind.Navigation:
+                button.BackColor = Color.FromArgb(15, 25, 45);
+                button.ForeColor = Color.FromArgb(214, 224, 239);
+                button.FlatAppearance.BorderColor = Color.FromArgb(49, 65, 91);
+                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(29, 45, 72);
+                button.Margin = new Padding(0, 0, 0, 8);
+                button.TextAlign = ContentAlignment.MiddleLeft;
+                button.Padding = new Padding(14, 0, 0, 0);
                 break;
             default:
                 button.BackColor = Color.White;
-                button.ForeColor = Color.FromArgb(22, 52, 72);
-                button.FlatAppearance.BorderColor = Color.FromArgb(199, 210, 217);
+                button.ForeColor = Color.FromArgb(39, 52, 73);
+                button.FlatAppearance.BorderColor = Color.FromArgb(207, 213, 224);
+                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(244, 247, 251);
                 break;
         }
     }
 
     private void LoadVoices()
     {
-        _voiceBox.Items.Clear();
-
-        foreach (var voicePath in ResolvePiperVoicePaths())
+        if (_voiceBox.SelectedItem is VoiceOption currentVoice)
         {
-            var name = Path.GetFileNameWithoutExtension(voicePath);
-            _voiceBox.Items.Add(new VoiceOption(name, InferPiperVoiceGender(name), voicePath));
+            _voiceSelections[currentVoice.Engine] = currentVoice.Id;
         }
 
-        _voiceBox.SelectedIndex = _voiceBox.Items.Count == 0 ? -1 : 0;
+        _voiceBox.Items.Clear();
+        var engine = (_speechEngineBox.SelectedItem as SpeechEngineOption)?.Kind ?? SpeechEngineKind.Windows;
+
+        if (engine == SpeechEngineKind.Windows)
+        {
+            foreach (var voice in WindowsSpeechSession.GetInstalledVoices())
+            {
+                _voiceBox.Items.Add(new VoiceOption(
+                    SpeechEngineKind.Windows,
+                    voice.Name,
+                    voice.Gender,
+                    voice.Name,
+                    voice.Culture));
+            }
+        }
+        else
+        {
+            foreach (var voicePath in ResolvePiperVoicePaths())
+            {
+                var name = Path.GetFileNameWithoutExtension(voicePath);
+                _voiceBox.Items.Add(new VoiceOption(
+                    SpeechEngineKind.Piper,
+                    name,
+                    InferPiperVoiceGender(name),
+                    voicePath,
+                    "local neural model"));
+            }
+        }
+
+        var preferredVoice = _voiceSelections.TryGetValue(engine, out var selectedVoice)
+            ? selectedVoice
+            : _savedVoiceName;
+        var savedIndex = -1;
+        if (!string.IsNullOrWhiteSpace(preferredVoice))
+        {
+            for (var index = 0; index < _voiceBox.Items.Count; index++)
+            {
+                if (_voiceBox.Items[index] is VoiceOption option
+                    && (string.Equals(option.Id, preferredVoice, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(option.Name, preferredVoice, StringComparison.OrdinalIgnoreCase)))
+                {
+                    savedIndex = index;
+                    break;
+                }
+            }
+        }
+
+        _voiceBox.SelectedIndex = savedIndex >= 0
+            ? savedIndex
+            : _voiceBox.Items.Count == 0 ? -1 : 0;
     }
 
     private void LoadAppSettings()
@@ -558,12 +960,36 @@ public partial class Form1 : Form
         _audioWorkersBox.Value = Math.Clamp(settings.AudioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers);
         _editorCleanupBox.Checked = settings.EditorCleanup;
         _localAiEditorBox.Checked = settings.LocalAiEditor;
+        _rateBox.Value = Math.Clamp(settings.SpeechRate, (int)_rateBox.Minimum, (int)_rateBox.Maximum);
+        _volumeBox.Value = Math.Clamp(settings.Mp3Volume, (int)_volumeBox.Minimum, (int)_volumeBox.Maximum);
+        _savedVoiceName = settings.SpeechVoice?.Trim() ?? string.Empty;
         if (!string.IsNullOrWhiteSpace(settings.DefaultOutputFolder))
         {
             _outputBox.Text = settings.DefaultOutputFolder.Trim();
         }
 
+        var requestedEngine = Enum.TryParse<SpeechEngineKind>(settings.SpeechEngine, ignoreCase: true, out var parsedEngine)
+            ? parsedEngine
+            : SpeechEngineKind.Windows;
+        if (requestedEngine == SpeechEngineKind.Windows
+            && WindowsSpeechSession.GetInstalledVoices().Count == 0
+            && ResolvePiperVoicePaths().Any())
+        {
+            requestedEngine = SpeechEngineKind.Piper;
+        }
+
+        var engineIndex = _speechEngineBox.Items
+            .OfType<SpeechEngineOption>()
+            .Select((option, index) => new { option, index })
+            .Where(item => item.option.Kind == requestedEngine)
+            .Select(item => item.index)
+            .DefaultIfEmpty(0)
+            .First();
+        _speechEngineBox.SelectedIndex = engineIndex;
+        LoadVoices();
+        UpdateSpeechEngineUi();
         UpdateAudioWorkerControls();
+        UpdateStorageLabel();
     }
 
     private void SaveAppSettings(bool autoAudioWorkers, int audioWorkers)
@@ -575,7 +1001,11 @@ public partial class Form1 : Form
                 Math.Clamp(audioWorkers, ManualMinAudioWorkers, ManualMaxAudioWorkers),
                 _outputBox?.Text.Trim() ?? string.Empty,
                 _editorCleanupBox?.Checked ?? false,
-                _localAiEditorBox?.Checked ?? false));
+                _localAiEditorBox?.Checked ?? false,
+                ((_speechEngineBox?.SelectedItem as SpeechEngineOption)?.Kind ?? SpeechEngineKind.Windows).ToString(),
+                (_voiceBox?.SelectedItem as VoiceOption)?.Id ?? string.Empty,
+                _rateBox is null ? 0 : (int)_rateBox.Value,
+                _volumeBox is null ? 100 : (int)_volumeBox.Value));
         }
         catch (Exception ex) when (IsPathAccessException(ex))
         {
@@ -597,6 +1027,30 @@ public partial class Form1 : Form
 
         var running = _runTask is { IsCompleted: false };
         _audioWorkersBox.Enabled = !_autoAudioWorkersBox.Checked && !running;
+    }
+
+    private void UpdateSpeechEngineUi()
+    {
+        if (_speechEngineBox is null || _rateLabel is null || _speechHintLabel is null)
+        {
+            return;
+        }
+
+        var engine = (_speechEngineBox.SelectedItem as SpeechEngineOption)?.Kind ?? SpeechEngineKind.Windows;
+        if (engine == SpeechEngineKind.Windows)
+        {
+            _rateLabel.Text = "Speaking rate";
+            _speechHintLabel.Text = _voiceBox.Items.Count == 0
+                ? "No Windows speech voice is installed. Install a Windows voice or choose Piper."
+                : "Recommended: fast, fully local Windows speech with stable pronunciation and no neural babbling.";
+        }
+        else
+        {
+            _rateLabel.Text = "Piper speed";
+            _speechHintLabel.Text = _voiceBox.Items.Count == 0
+                ? "Piper is not installed. Add its runtime and ONNX voice files under tools\\piper."
+                : "Optional neural speech. It may sound more natural, but it is slower and can occasionally misread text.";
+        }
     }
 
     private void LoadUrlHistory()
@@ -654,10 +1108,14 @@ public partial class Form1 : Form
             return false;
         }
 
+        var engine = (_speechEngineBox.SelectedItem as SpeechEngineOption)?.Kind ?? SpeechEngineKind.Windows;
         var voice = _voiceBox.SelectedItem as VoiceOption;
-        if (voice is null)
+        if (voice is null || voice.Engine != engine)
         {
-            MessageBox.Show("No Piper voice model was found. Add a .onnx voice model under tools\\piper\\voices.", "Missing Piper Voice", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            var message = engine == SpeechEngineKind.Windows
+                ? "No Windows speech voice is installed. Add an English voice in Windows Settings, or choose Piper."
+                : "No Piper voice model was found. Add a .onnx voice model under tools\\piper\\voices, or choose Windows TTS.";
+            MessageBox.Show(message, "Missing Speech Voice", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
 
@@ -696,7 +1154,9 @@ public partial class Form1 : Form
             (int)_rateBox.Value,
             (int)_volumeBox.Value,
             (int)_maxChaptersBox.Value,
-            voice.ModelPath,
+            engine,
+            voice.Id,
+            voice.Name,
             _resumeBox.Checked,
             _preferMp3Box.Checked,
             _skipNotesBox.Checked,
@@ -729,17 +1189,18 @@ public partial class Form1 : Form
         _runCts = new CancellationTokenSource();
         _paused = false;
         ResetSpeechTracking();
+        SetActiveNovelOutputPath(config.OutputFolder);
         SetRunningUi(true);
         Log($"Root log: {ResolveRootLogPath()}");
         Log($"Novel: {config.NovelSlug}");
         Log($"Output: {config.OutputFolder}");
-        Log("Piper instances: 1 persistent process");
+        Log($"Speech engine: {config.SpeechEngine} — {config.VoiceDisplayName}");
         Log(config.AutoAudioWorkers
             ? $"MP3 workers: up to {config.AudioWorkerCount} (auto from {Environment.ProcessorCount} logical CPU(s))"
             : $"MP3 workers: up to {config.AudioWorkerCount} (manual)");
         Log($"Editor cleanup: {(config.EditorCleanup ? "on" : "off")}");
         Log($"Local AI editor: {(config.LocalAiEditor ? "on" : "off")}");
-        Log("Fetched text is spooled to disk, then processed by the single Piper queue.");
+        Log("Fetched text is spooled to disk, then processed by one speech queue.");
 
         _runTask = Task.Run(() => RunCrawlerAsync(config, _runCts.Token));
         try
@@ -766,6 +1227,7 @@ public partial class Form1 : Form
         }
         finally
         {
+            SetActiveNovelOutputPath(null);
             SetRunningUi(false);
             SetStatus("Idle");
             _runCts.Dispose();
@@ -782,7 +1244,7 @@ public partial class Form1 : Form
 
         if (config.Resume)
         {
-            var missingEntry = FindFirstMissingManifestEntry(manifestPath, config.OutputFolder);
+            var missingEntry = FindFirstMissingManifestEntry(manifestPath, config);
             if (missingEntry is not null)
             {
                 currentUrl = missingEntry.PageUrl;
@@ -813,12 +1275,22 @@ public partial class Form1 : Form
             throw new InvalidOperationException("ffmpeg was not found on PATH. Install ffmpeg or add it to PATH to save MP3 files.");
         }
 
+        await using var characterDirectory = await TryLoadCharacterDirectoryAsync(config, token);
         var workerCount = config.AudioWorkerCount;
         while (true)
         {
             try
             {
-                await RunCrawlerPipelineAsync(config, statePath, manifestPath, currentUrl, chapterIndex, makeMp3, workerCount, token);
+                await RunCrawlerPipelineAsync(
+                    config,
+                    statePath,
+                    manifestPath,
+                    currentUrl,
+                    chapterIndex,
+                    makeMp3,
+                    workerCount,
+                    characterDirectory,
+                    token);
                 return;
             }
             catch (Exception ex) when (ShouldReduceAudioWorkers(config, workerCount, ex))
@@ -827,7 +1299,12 @@ public partial class Form1 : Form
                 Log($"System pressure detected during audio conversion: {ex.GetBaseException().Message}");
                 Log($"Reducing audio workers from {workerCount} to {reducedWorkerCount} for this run.");
                 workerCount = reducedWorkerCount;
-                (currentUrl, chapterIndex) = ResolveSavedRunPoint(statePath, manifestPath, config.OutputFolder, currentUrl, chapterIndex);
+                (currentUrl, chapterIndex) = ResolveSavedRunPoint(
+                    config,
+                    statePath,
+                    manifestPath,
+                    currentUrl,
+                    chapterIndex);
                 if (string.IsNullOrWhiteSpace(currentUrl))
                 {
                     return;
@@ -846,9 +1323,10 @@ public partial class Form1 : Form
         int chapterIndex,
         bool makeMp3,
         int workerCount,
+        NovelCharacterDirectory? characterDirectory,
         CancellationToken token)
     {
-        var piperQueue = Channel.CreateUnbounded<ChapterJob>(new UnboundedChannelOptions
+        var speechQueue = Channel.CreateUnbounded<ChapterJob>(new UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = true,
@@ -864,13 +1342,14 @@ public partial class Form1 : Form
 
         using var pipelineCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         var completionTracker = new ChapterCompletionTracker(statePath, manifestPath, config.OutputFolder, chapterIndex);
-        var scraperTask = ScrapeChaptersAsync(config, statePath, currentUrl, chapterIndex, piperQueue.Writer, config.Resume, pipelineCts.Token);
-        var piperTask = ProcessPiperQueueAsync(
+        var scraperTask = ScrapeChaptersAsync(config, statePath, currentUrl, chapterIndex, speechQueue.Writer, config.Resume, pipelineCts.Token);
+        var speechTask = ProcessSpeechQueueAsync(
             config,
-            piperQueue.Reader,
+            speechQueue.Reader,
             conversionQueue.Writer,
             makeMp3,
             completionTracker,
+            characterDirectory,
             pipelineCts.Token);
         var conversionTasks = Enumerable
             .Range(1, workerCount)
@@ -882,44 +1361,55 @@ public partial class Form1 : Form
                 completionTracker,
                 pipelineCts.Token));
         var tasks = conversionTasks
-            .Append(piperTask)
+            .Append(speechTask)
             .Append(scraperTask)
             .ToArray();
         var scrapeStopReason = ScrapeStopReason.Unknown;
         var scraperCompleted = false;
 
-        while (tasks.Any(task => !task.IsCompleted))
+        try
         {
-            var completedTask = await Task.WhenAny(tasks.Where(task => !task.IsCompleted));
-            if (completedTask.IsFaulted)
+            while (tasks.Any(task => !task.IsCompleted))
             {
-                pipelineCts.Cancel();
-                break;
-            }
-
-            if (completedTask.IsCanceled)
-            {
-                pipelineCts.Cancel();
-                break;
-            }
-
-            if (completedTask == scraperTask && !scraperCompleted)
-            {
-                scrapeStopReason = await scraperTask;
-                scraperCompleted = true;
-                if (scrapeStopReason == ScrapeStopReason.EndOfContent)
+                var completedTask = await Task.WhenAny(tasks.Where(task => !task.IsCompleted));
+                if (completedTask.IsFaulted)
                 {
-                    SetStatus("Finishing queued audio");
-                    Log("Reached the final chapter; finishing Piper and MP3 queues, then stopping automatically.");
+                    pipelineCts.Cancel();
+                    break;
+                }
+
+                if (completedTask.IsCanceled)
+                {
+                    pipelineCts.Cancel();
+                    break;
+                }
+
+                if (completedTask == scraperTask && !scraperCompleted)
+                {
+                    scrapeStopReason = await scraperTask;
+                    scraperCompleted = true;
+                    if (scrapeStopReason == ScrapeStopReason.EndOfContent)
+                    {
+                        SetStatus("Finishing queued audio");
+                        Log("Reached the final chapter; finishing speech and MP3 queues, then stopping automatically.");
+                    }
                 }
             }
+
+            await Task.WhenAll(tasks);
+
+            if (scraperCompleted && scrapeStopReason == ScrapeStopReason.EndOfContent)
+            {
+                Log("All queued audio work finished; run stopped automatically.");
+            }
         }
-
-        await Task.WhenAll(tasks);
-
-        if (scraperCompleted && scrapeStopReason == ScrapeStopReason.EndOfContent)
+        finally
         {
-            Log("All queued audio work finished; run stopped automatically.");
+            pipelineCts.Cancel();
+            while (conversionQueue.Reader.TryRead(out var abandonedJob))
+            {
+                CleanupAbandonedWavJob(abandonedJob);
+            }
         }
     }
 
@@ -930,13 +1420,193 @@ public partial class Form1 : Form
 
     private bool TryPrepareOutputFolder(RunConfig config)
     {
-        return TryPrepareWritableFolder(
-            config.OutputFolder,
-            "Output Folder Not Accessible",
-            "Kiskadee cannot write to the selected output folder.");
+        if (!CanUseNovelOutputFolder(config))
+        {
+            return false;
+        }
+
+        if (!TryPrepareWritableFolder(
+                config.OutputFolder,
+                "Output Folder Not Accessible",
+                "Kiskadee cannot write to the selected output folder."))
+        {
+            return false;
+        }
+
+        return TryWriteNovelMarker(config);
     }
 
-    private bool TryPrepareWritableFolder(string folder, string title, string intro)
+    private bool CanUseNovelOutputFolder(RunConfig config)
+    {
+        try
+        {
+            if (Directory.Exists(config.OutputFolder)
+                && IsActualFileSystemLink(new DirectoryInfo(config.OutputFolder)))
+            {
+                MessageBox.Show(
+                    this,
+                    $"The novel output folder is a symbolic link or junction and cannot be used safely:\n\n{config.OutputFolder}",
+                    "Linked Novel Folder Is Not Allowed",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return false;
+            }
+
+            if (!Directory.Exists(config.OutputFolder)
+                || !Directory.EnumerateFileSystemEntries(config.OutputFolder).Any()
+                || IsValidNovelMarker(
+                    Path.Combine(config.OutputFolder, NovelMarkerFileName),
+                    config.NovelSlug)
+                || Directory.EnumerateFiles(config.OutputFolder, "*", SearchOption.TopDirectoryOnly)
+                    .Select(Path.GetFileName)
+                    .OfType<string>()
+                    .Any(fileName => IsLegacyNovelMarker(fileName, config.NovelSlug)))
+            {
+                return true;
+            }
+
+            MessageBox.Show(
+                this,
+                $"The folder Kiskadee would use for this novel already contains files, but it has no Kiskadee novel marker:\n\n{config.OutputFolder}\n\nChoose a different base output folder or move those unrelated files first. Kiskadee will not claim an existing folder because the novel manager can permanently delete marked novel folders.",
+                "Existing Folder Is Not a Kiskadee Novel",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return false;
+        }
+        catch (Exception ex) when (IsPathAccessException(ex))
+        {
+            ShowPathAccessError(
+                "Output Folder Not Accessible",
+                "Kiskadee could not safely inspect the selected novel folder.",
+                config.OutputFolder,
+                ex);
+            return false;
+        }
+    }
+
+    private static bool IsValidNovelMarker(string markerPath, string novelSlug)
+    {
+        try
+        {
+            if (!File.Exists(markerPath))
+            {
+                return false;
+            }
+
+            var marker = JsonSerializer.Deserialize<NovelOwnershipMarker>(
+                File.ReadAllText(markerPath, Encoding.UTF8),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            return marker is
+                {
+                    SchemaVersion: >= 1,
+                    Application: AppName
+                }
+                && string.Equals(marker.NovelSlug, novelSlug, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsLegacyNovelMarker(string fileName, string novelSlug)
+    {
+        return IsFileNamePattern(fileName, "chapter_tts_progress_", novelSlug, ".json")
+            || IsFileNamePattern(fileName, "chapter_audio_manifest_", novelSlug, ".json")
+            || IsFileNamePattern(fileName, "scrape_wait_", novelSlug, ".json")
+            || IsFileNamePattern(fileName, "scrape_errors_", novelSlug, ".jsonl");
+    }
+
+    private static bool IsFileNamePattern(
+        string fileName,
+        string prefix,
+        string novelSlug,
+        string extension)
+    {
+        return string.Equals(
+            fileName,
+            $"{prefix}{novelSlug}{extension}",
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsActualFileSystemLink(FileSystemInfo info)
+    {
+        if ((info.Attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            return info.LinkTarget is not null
+                || info.ResolveLinkTarget(returnFinalTarget: false) is not null;
+        }
+        catch
+        {
+            // OneDrive placeholders can carry ReparsePoint without being links.
+            return false;
+        }
+    }
+
+    private bool TryWriteNovelMarker(RunConfig config)
+    {
+        var markerPath = Path.Combine(config.OutputFolder, NovelMarkerFileName);
+        var tempPath = $"{markerPath}.{Guid.NewGuid():N}.tmp";
+
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var createdUtc = now;
+            if (File.Exists(markerPath))
+            {
+                try
+                {
+                    var existing = JsonSerializer.Deserialize<NovelOwnershipMarker>(
+                        File.ReadAllText(markerPath, Encoding.UTF8));
+                    if (existing?.CreatedUtc is { } savedCreatedUtc
+                        && savedCreatedUtc != default)
+                    {
+                        createdUtc = savedCreatedUtc;
+                    }
+                }
+                catch (JsonException)
+                {
+                    Log("The existing novel ownership marker was invalid and will be replaced.");
+                }
+            }
+
+            var marker = new NovelOwnershipMarker(
+                SchemaVersion: 1,
+                Application: AppName,
+                NovelSlug: config.NovelSlug,
+                StartUrl: config.StartUrl,
+                CreatedUtc: createdUtc,
+                UpdatedUtc: now);
+            var json = JsonSerializer.Serialize(marker, new JsonSerializerOptions { WriteIndented = true });
+            RunFileActionWithRetry(() => File.WriteAllText(tempPath, json, Encoding.UTF8));
+            RunFileActionWithRetry(() => File.Move(tempPath, markerPath, overwrite: true));
+            return true;
+        }
+        catch (Exception ex) when (IsPathAccessException(ex))
+        {
+            ShowPathAccessError(
+                "Novel Folder Not Accessible",
+                "Kiskadee could not create the safety marker for this novel folder.",
+                markerPath,
+                ex);
+            return false;
+        }
+        finally
+        {
+            TryDelete(tempPath);
+        }
+    }
+
+    private bool TryPrepareWritableFolder(
+        string folder,
+        string title,
+        string intro,
+        IWin32Window? dialogOwner = null)
     {
         try
         {
@@ -948,17 +1618,22 @@ public partial class Form1 : Form
         }
         catch (Exception ex) when (IsPathAccessException(ex))
         {
-            ShowPathAccessError(title, intro, folder, ex);
+            ShowPathAccessError(title, intro, folder, ex, dialogOwner);
             return false;
         }
     }
 
-    private void ShowPathAccessError(string title, string intro, string path, Exception exception)
+    private void ShowPathAccessError(
+        string title,
+        string intro,
+        string path,
+        Exception exception,
+        IWin32Window? dialogOwner = null)
     {
         var root = exception.GetBaseException();
         Log($"Path access error at {path}: {root.Message}");
         MessageBox.Show(
-            this,
+            dialogOwner ?? this,
             $"{intro}\n\nPath:\n{path}\n\nWindows said:\n{root.Message}\n\nChoose a normal folder you own, such as Documents\\Kiskadee Audio. Avoid protected system folders, OneDrive folders that are syncing or locked, and files currently open in another app.",
             title,
             MessageBoxButtons.OK,
@@ -1036,13 +1711,13 @@ public partial class Form1 : Form
     }
 
     private static (string? CurrentUrl, int ChapterIndex) ResolveSavedRunPoint(
+        RunConfig config,
         string statePath,
         string manifestPath,
-        string outputFolder,
         string? fallbackUrl,
         int fallbackChapterIndex)
     {
-        var missingEntry = FindFirstMissingManifestEntry(manifestPath, outputFolder);
+        var missingEntry = FindFirstMissingManifestEntry(manifestPath, config);
         if (missingEntry is not null)
         {
             return (missingEntry.PageUrl, missingEntry.ChapterIndex);
@@ -1198,16 +1873,17 @@ public partial class Form1 : Form
         }
     }
 
-    private async Task ProcessPiperQueueAsync(
+    private async Task ProcessSpeechQueueAsync(
         RunConfig config,
         ChannelReader<ChapterJob> reader,
         ChannelWriter<WavConversionJob> writer,
         bool makeMp3,
         ChapterCompletionTracker completionTracker,
+        NovelCharacterDirectory? characterDirectory,
         CancellationToken token)
     {
         Exception? error = null;
-        await using var piperSession = new PersistentPiperSession(config, Log);
+        await using var speechSession = CreateSpeechSynthesisSession(config);
         await using var aiEditorSession = await LocalAiEditorSession.TryStartAsync(config.LocalAiEditor, config.OutputFolder, Log, token);
 
         try
@@ -1219,10 +1895,30 @@ public partial class Form1 : Form
 
                 try
                 {
-                    var wavJob = await ProcessPiperJobAsync(config, makeMp3, completionTracker, piperSession, aiEditorSession, job, token);
+                    var wavJob = await ProcessSpeechJobAsync(
+                        config,
+                        makeMp3,
+                        completionTracker,
+                        speechSession,
+                        aiEditorSession,
+                        characterDirectory,
+                        job,
+                        token);
                     if (wavJob is not null)
                     {
-                        await writer.WriteAsync(wavJob, token);
+                        var queuedForConversion = false;
+                        try
+                        {
+                            await writer.WriteAsync(wavJob, token);
+                            queuedForConversion = true;
+                        }
+                        finally
+                        {
+                            if (!queuedForConversion)
+                            {
+                                CleanupAbandonedWavJob(wavJob);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && IsPathAccessException(ex))
@@ -1242,12 +1938,13 @@ public partial class Form1 : Form
         }
     }
 
-    private async Task<WavConversionJob?> ProcessPiperJobAsync(
+    private async Task<WavConversionJob?> ProcessSpeechJobAsync(
         RunConfig config,
         bool makeMp3,
         ChapterCompletionTracker completionTracker,
-        PersistentPiperSession piperSession,
+        ISpeechSynthesisSession speechSession,
         LocalAiEditorSession? aiEditorSession,
+        NovelCharacterDirectory? characterDirectory,
         ChapterJob job,
         CancellationToken token)
     {
@@ -1255,22 +1952,38 @@ public partial class Form1 : Form
         var extension = makeMp3 ? ".mp3" : ".wav";
         var outputPath = Path.Combine(config.OutputFolder, $"chapter_{job.ChapterIndex:0000}_{safeTitle}{extension}");
         var chapterTimer = Stopwatch.StartNew();
-        SetStatus($"Piper: chapter {job.ChapterIndex}");
+        SetStatus($"Speech: chapter {job.ChapterIndex}");
 
-        if (IsValidAudioFile(outputPath))
-        {
-            Log($"Audio already exists for chapter {job.ChapterIndex}; keeping {outputPath}");
-            CompleteChapter(job, outputPath, completionTracker, "existing audio", chapterTimer);
-            return null;
-        }
-
-        Log($"Piper converting \"{job.ChapterTitle}\" to temporary WAV for {outputPath}");
         var readTimer = Stopwatch.StartNew();
         var content = await ReadAllTextWithRetryAsync(job.ContentPath, token);
         readTimer.Stop();
         Log($"Chapter {job.ChapterIndex} loaded queued text in {FormatDuration(readTimer.Elapsed)} ({content.Length:N0} chars).");
 
-        return await WritePiperWavJobAsync(content, outputPath, makeMp3, config, piperSession, aiEditorSession, job, chapterTimer, token);
+        if (IsValidAudioFile(outputPath))
+        {
+            await UpdateNovelCharacterDirectoryAsync(
+                characterDirectory,
+                job,
+                content,
+                includeEditorContext: false,
+                token);
+            Log($"Audio already exists for chapter {job.ChapterIndex}; keeping {outputPath}");
+            CompleteChapter(job, outputPath, completionTracker, "existing audio", chapterTimer);
+            return null;
+        }
+
+        Log($"{speechSession.EngineDisplayName} converting \"{job.ChapterTitle}\" to temporary WAV for {outputPath}");
+        return await WriteSpeechWavJobAsync(
+            content,
+            outputPath,
+            makeMp3,
+            config,
+            speechSession,
+            aiEditorSession,
+            characterDirectory,
+            job,
+            chapterTimer,
+            token);
     }
 
     private async Task ProcessConversionQueueAsync(
@@ -1355,7 +2068,7 @@ public partial class Form1 : Form
             CompleteChapter(wavJob.Job, wavJob.OutputPath, completionTracker, $"MP3 worker {workerNumber}", wavJob.ChapterTimer);
             wavJob.ChapterTimer.Stop();
             Log(
-                $"Chapter {wavJob.Job.ChapterIndex} conversion timings: clean {FormatDuration(wavJob.CleanElapsed)}, temp folder {FormatDuration(wavJob.TempFolderElapsed)}, Piper {FormatDuration(wavJob.PiperElapsed)}, ffmpeg {FormatDuration(wavJob.FfmpegElapsed)}, publish {FormatDuration(wavJob.PublishElapsed)}, total {FormatDuration(wavJob.ChapterTimer.Elapsed)}, final {ProgramStorageBudget.FormatBytes(GetFileLengthSafe(wavJob.OutputPath))}.");
+                $"Chapter {wavJob.Job.ChapterIndex} conversion timings: clean {FormatDuration(wavJob.CleanElapsed)}, temp folder {FormatDuration(wavJob.TempFolderElapsed)}, speech {FormatDuration(wavJob.SpeechElapsed)}, ffmpeg {FormatDuration(wavJob.FfmpegElapsed)}, publish {FormatDuration(wavJob.PublishElapsed)}, total {FormatDuration(wavJob.ChapterTimer.Elapsed)}, final {ProgramStorageBudget.FormatBytes(GetFileLengthSafe(wavJob.OutputPath))}.");
 
             TryDelete(wavJob.Job.ContentPath);
             TryDelete(GetQueuedTextMetadataPath(wavJob.Job.ContentPath));
@@ -1400,6 +2113,41 @@ public partial class Form1 : Form
         TryDelete(wavJob.TempWavPath);
         TryDelete(wavJob.TempAudioPath);
         TryDeleteDirectory(wavJob.ConversionFolder);
+    }
+
+    private async Task<NovelCharacterDirectory?> TryLoadCharacterDirectoryAsync(
+        RunConfig config,
+        CancellationToken token)
+    {
+        try
+        {
+            return await NovelCharacterDirectory.LoadAsync(
+                config.OutputFolder,
+                config.NovelSlug,
+                Log,
+                token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log(
+                $"Character directory is unavailable for this run; audio generation will continue without persistent character context: {ex.GetBaseException().Message}");
+            return null;
+        }
+    }
+
+    private void CleanupAbandonedWavJob(WavConversionJob wavJob)
+    {
+        if (wavJob.ChapterTimer.IsRunning)
+        {
+            wavJob.ChapterTimer.Stop();
+        }
+
+        ReleaseSpeechBudget(wavJob.EstimatedSpeechBytes);
+        CleanupWavConversionJob(wavJob);
     }
 
     private void LogPathAccessAndContinue(RunConfig config, ChapterJob job, Exception exception)
@@ -2307,18 +3055,90 @@ public partial class Form1 : Form
             || lowered.Contains("patreon");
     }
 
-    private async Task<WavConversionJob> WritePiperWavJobAsync(
+    private async Task<string> UpdateNovelCharacterDirectoryAsync(
+        NovelCharacterDirectory? characterDirectory,
+        ChapterJob job,
+        string originalContent,
+        bool includeEditorContext,
+        CancellationToken token)
+    {
+        if (characterDirectory is null)
+        {
+            return string.Empty;
+        }
+
+        var detectedNames = NovelTextEditor.DetectCharacterNames(originalContent);
+        try
+        {
+            var directoryUpdate = await characterDirectory.UpdateChapterAsync(
+                job.ChapterIndex,
+                job.ChapterTitle,
+                originalContent,
+                detectedNames,
+                token);
+            if (directoryUpdate.Changed)
+            {
+                Log(
+                    $"Chapter {job.ChapterIndex} character directory updated: " +
+                    $"{directoryUpdate.TotalCharacters:N0} total, {directoryUpdate.NewCharacters:N0} new; " +
+                    $"chapter names {FormatNameList(directoryUpdate.ChapterCharacters)}.");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log(
+                $"Chapter {job.ChapterIndex} character directory update was skipped; audio generation will continue: {ex.GetBaseException().Message}");
+        }
+
+        if (!includeEditorContext)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return await characterDirectory.BuildContextAsync(
+                originalContent,
+                detectedNames,
+                token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log(
+                $"Chapter {job.ChapterIndex} character context could not be prepared for the AI editor: {ex.GetBaseException().Message}");
+            return string.Empty;
+        }
+    }
+
+    private async Task<WavConversionJob> WriteSpeechWavJobAsync(
         string content,
         string outputPath,
         bool makeMp3,
         RunConfig config,
-        PersistentPiperSession piperSession,
+        ISpeechSynthesisSession speechSession,
         LocalAiEditorSession? aiEditorSession,
+        NovelCharacterDirectory? characterDirectory,
         ChapterJob job,
         Stopwatch chapterTimer,
         CancellationToken token)
     {
         var originalCharacterCount = content.Length;
+        var originalContent = content;
+        var characterContext = await UpdateNovelCharacterDirectoryAsync(
+            characterDirectory,
+            job,
+            originalContent,
+            includeEditorContext: config.LocalAiEditor && aiEditorSession is not null,
+            token);
+
         var cleanTimer = Stopwatch.StartNew();
         if (config.EditorCleanup)
         {
@@ -2332,7 +3152,12 @@ public partial class Form1 : Form
         if (config.LocalAiEditor && aiEditorSession is not null)
         {
             var aiTimer = Stopwatch.StartNew();
-            var aiResult = await aiEditorSession.EditAsync(content, job.ChapterTitle, job.ChapterIndex, token);
+            var aiResult = await aiEditorSession.EditAsync(
+                content,
+                job.ChapterTitle,
+                job.ChapterIndex,
+                characterContext,
+                token);
             aiTimer.Stop();
             if (aiResult.Accepted)
             {
@@ -2362,7 +3187,7 @@ public partial class Form1 : Form
         var tempAudioPath = makeMp3
             ? Path.Combine(conversionFolder, $"{outputName}.mp3")
             : tempWavPath;
-        var piperElapsed = TimeSpan.Zero;
+        var speechElapsed = TimeSpan.Zero;
         var activeSpeechJobs = 0;
 
         try
@@ -2372,12 +3197,19 @@ public partial class Form1 : Form
                 $"Chapter {job.ChapterIndex} TTS timing start: {originalCharacterCount:N0} raw chars, {content.Length:N0} TTS chars, output {Path.GetExtension(outputPath).TrimStart('.').ToUpperInvariant()}, estimated {ProgramStorageBudget.FormatBytes(estimatedSpeechBytes)}, active speech jobs {activeSpeechJobs}.");
 
             SetStatus($"Generating speech for chapter {job.ChapterIndex}");
-            Log($"Chapter {job.ChapterIndex} Piper job starting.");
-            var piperTimer = Stopwatch.StartNew();
-            await piperSession.WriteWavAsync(content, tempWavPath, job.ChapterIndex, token);
-            piperTimer.Stop();
-            piperElapsed = piperTimer.Elapsed;
-            Log($"Chapter {job.ChapterIndex} Piper finished in {FormatDuration(piperElapsed)}; temp WAV {ProgramStorageBudget.FormatBytes(GetFileLengthSafe(tempWavPath))}.");
+            Log($"Chapter {job.ChapterIndex} {speechSession.EngineDisplayName} job starting.");
+            var speechTimer = Stopwatch.StartNew();
+            await speechSession.WriteWavAsync(content, tempWavPath, job.ChapterIndex, token);
+            await WaitForStableFileAsync(tempWavPath, token);
+            if (!IsValidWavFile(tempWavPath))
+            {
+                throw new InvalidOperationException(
+                    $"{speechSession.EngineDisplayName} did not produce a valid WAV file for chapter {job.ChapterIndex}.");
+            }
+
+            speechTimer.Stop();
+            speechElapsed = speechTimer.Elapsed;
+            Log($"Chapter {job.ChapterIndex} {speechSession.EngineDisplayName} finished in {FormatDuration(speechElapsed)}; temp WAV {ProgramStorageBudget.FormatBytes(GetFileLengthSafe(tempWavPath))}.");
 
             return new WavConversionJob(
                 job,
@@ -2389,7 +3221,7 @@ public partial class Form1 : Form
                 estimatedSpeechBytes,
                 cleanTimer.Elapsed,
                 tempFolderTimer.Elapsed,
-                piperElapsed,
+                speechElapsed,
                 chapterTimer);
         }
         catch
@@ -2404,7 +3236,7 @@ public partial class Form1 : Form
         finally
         {
             var remainingSpeechJobs = EndSpeechJob();
-            Log($"Chapter {job.ChapterIndex} Piper stage cleanup: active speech jobs now {remainingSpeechJobs}, elapsed {FormatDuration(chapterTimer.Elapsed)}.");
+            Log($"Chapter {job.ChapterIndex} speech stage cleanup: active speech jobs now {remainingSpeechJobs}, elapsed {FormatDuration(chapterTimer.Elapsed)}.");
         }
     }
 
@@ -2468,12 +3300,25 @@ public partial class Form1 : Form
         string outputPath,
         bool makeMp3,
         RunConfig config,
-        PersistentPiperSession piperSession,
+        ISpeechSynthesisSession speechSession,
+        LocalAiEditorSession? aiEditorSession,
+        NovelCharacterDirectory? characterDirectory,
+        string chapterTitle,
         int chapterIndex,
         CancellationToken token)
     {
-        var repairJob = new ChapterJob(chapterIndex, string.Empty, Path.GetFileNameWithoutExtension(outputPath), null, string.Empty);
-        var wavJob = await WritePiperWavJobAsync(content, outputPath, makeMp3, config, piperSession, null, repairJob, Stopwatch.StartNew(), token);
+        var repairJob = new ChapterJob(chapterIndex, string.Empty, chapterTitle, null, string.Empty);
+        var wavJob = await WriteSpeechWavJobAsync(
+            content,
+            outputPath,
+            makeMp3,
+            config,
+            speechSession,
+            aiEditorSession,
+            characterDirectory,
+            repairJob,
+            Stopwatch.StartNew(),
+            token);
         var completed = false;
 
         try
@@ -2513,7 +3358,7 @@ public partial class Form1 : Form
 
             wavJob.ChapterTimer.Stop();
             Log(
-                $"Chapter {chapterIndex} repair timings: clean {FormatDuration(wavJob.CleanElapsed)}, temp folder {FormatDuration(wavJob.TempFolderElapsed)}, Piper {FormatDuration(wavJob.PiperElapsed)}, ffmpeg {FormatDuration(wavJob.FfmpegElapsed)}, publish {FormatDuration(wavJob.PublishElapsed)}, total {FormatDuration(wavJob.ChapterTimer.Elapsed)}, final {ProgramStorageBudget.FormatBytes(GetFileLengthSafe(outputPath))}.");
+                $"Chapter {chapterIndex} repair timings: clean {FormatDuration(wavJob.CleanElapsed)}, temp folder {FormatDuration(wavJob.TempFolderElapsed)}, speech {FormatDuration(wavJob.SpeechElapsed)}, ffmpeg {FormatDuration(wavJob.FfmpegElapsed)}, publish {FormatDuration(wavJob.PublishElapsed)}, total {FormatDuration(wavJob.ChapterTimer.Elapsed)}, final {ProgramStorageBudget.FormatBytes(GetFileLengthSafe(outputPath))}.");
             completed = true;
         }
         finally
@@ -2810,6 +3655,7 @@ public partial class Form1 : Form
 
     private void StopRun()
     {
+        AnimateActivityLogPosition(atTop: false);
         _runCts?.Cancel();
         _stopButton.Enabled = false;
         SetStatus("Stopping...");
@@ -2829,15 +3675,281 @@ public partial class Form1 : Form
         _stopButton.Enabled = running;
         _urlBox.Enabled = !running;
         _outputBox.Enabled = !running;
+        _speechEngineBox.Enabled = !running;
+        _voiceBox.Enabled = !running;
+        _rateBox.Enabled = !running;
+        _volumeBox.Enabled = !running;
+        _startIndexBox.Enabled = !running;
+        _maxChaptersBox.Enabled = !running;
+        _minDelayBox.Enabled = !running;
+        _maxDelayBox.Enabled = !running;
+        _resumeBox.Enabled = !running;
+        _skipNotesBox.Enabled = !running;
         _autoAudioWorkersBox.Enabled = !running;
         _audioWorkersBox.Enabled = !running && !_autoAudioWorkersBox.Checked;
         _editorCleanupBox.Enabled = !running;
         _localAiEditorBox.Enabled = !running;
         _phoneTransferButton.Enabled = true;
+        _manageNovelsButton.Enabled = !running;
         _missingChaptersButton.Enabled = !running;
+        if (_phoneTransferForm is { IsDisposed: false } transferForm)
+        {
+            transferForm.HostProcessingActive = running;
+        }
+
         SetProgress(false);
         SetStatus(running ? "Running" : "Idle");
         UpdateStorageLabel();
+        AnimateActivityLogPosition(atTop: running);
+    }
+
+    private void AnimateActivityLogPosition(bool atTop)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => AnimateActivityLogPosition(atTop));
+            return;
+        }
+
+        if (_contentScrollHost is null
+            || _contentBody is null
+            || _activityLogCard is null
+            || IsDisposed
+            || Disposing)
+        {
+            return;
+        }
+
+        if (_activityLogAnimationTimer is { Enabled: true }
+            && _activityLogAnimationTargetAtTop == atTop)
+        {
+            return;
+        }
+
+        if (_activityLogAnimationTimer is null && _activityLogAtTop == atTop)
+        {
+            return;
+        }
+
+        CancelActivityLogAnimation(resetScrollSpace: false);
+        _activityLogAnimationTargetAtTop = atTop;
+        var generation = _activityLogAnimationGeneration;
+
+        if (!Visible || !IsHandleCreated || _contentScrollHost.ClientSize.Height <= 0)
+        {
+            ApplyActivityLogPosition(atTop);
+            return;
+        }
+
+        if (atTop)
+        {
+            AnimateActivityLogToTop(generation);
+        }
+        else
+        {
+            AnimateActivityLogToBottom(generation);
+        }
+    }
+
+    private void AnimateActivityLogToTop(int generation)
+    {
+        PrepareActivityLogScrollSpace();
+        var startScroll = GetContentScrollY();
+
+        if (_activityLogAtTop)
+        {
+            StartActivityLogScrollAnimation(startScroll, 0, generation, FinishActivityLogAnimation);
+            return;
+        }
+
+        var activityVirtualTop = GetActivityLogVirtualTop();
+        StartActivityLogScrollAnimation(startScroll, activityVirtualTop, generation, () =>
+        {
+            if (generation != _activityLogAnimationGeneration)
+            {
+                return;
+            }
+
+            SetActivityLogLayout(atTop: true);
+            FinishActivityLogAnimation();
+        });
+    }
+
+    private void AnimateActivityLogToBottom(int generation)
+    {
+        PrepareActivityLogScrollSpace();
+
+        if (_activityLogAtTop)
+        {
+            var oldViewportTop = _contentScrollHost
+                .PointToClient(_activityLogCard.PointToScreen(Point.Empty))
+                .Y;
+
+            SetActivityLogLayout(atTop: false);
+            PrepareActivityLogScrollSpace();
+
+            var newVirtualTop = GetActivityLogVirtualTop();
+            SetContentScrollY(Math.Max(0, newVirtualTop - oldViewportTop));
+        }
+
+        var startScroll = GetContentScrollY();
+        StartActivityLogScrollAnimation(startScroll, 0, generation, FinishActivityLogAnimation);
+    }
+
+    private void StartActivityLogScrollAnimation(
+        int startScroll,
+        int targetScroll,
+        int generation,
+        Action completed)
+    {
+        const double durationMilliseconds = 440;
+        var stopwatch = Stopwatch.StartNew();
+        var timer = new System.Windows.Forms.Timer(components)
+        {
+            Interval = 15
+        };
+
+        _activityLogAnimationTimer = timer;
+        timer.Tick += (_, _) =>
+        {
+            if (generation != _activityLogAnimationGeneration
+                || IsDisposed
+                || Disposing)
+            {
+                timer.Stop();
+                timer.Dispose();
+                if (ReferenceEquals(_activityLogAnimationTimer, timer))
+                {
+                    _activityLogAnimationTimer = null;
+                }
+
+                return;
+            }
+
+            var progress = Math.Clamp(stopwatch.Elapsed.TotalMilliseconds / durationMilliseconds, 0, 1);
+            var easedProgress = 1 - Math.Pow(1 - progress, 3);
+            var currentScroll = (int)Math.Round(startScroll + ((targetScroll - startScroll) * easedProgress));
+            SetContentScrollY(currentScroll);
+
+            if (progress < 1)
+            {
+                return;
+            }
+
+            timer.Stop();
+            timer.Dispose();
+            if (ReferenceEquals(_activityLogAnimationTimer, timer))
+            {
+                _activityLogAnimationTimer = null;
+            }
+
+            completed();
+        };
+        timer.Start();
+    }
+
+    private void PrepareActivityLogScrollSpace()
+    {
+        var extraBottomSpace = Math.Max(
+            0,
+            _contentScrollHost.ClientSize.Height - _activityLogCard.Height + ScaleUi(16));
+        _contentBody.Padding = new Padding(0, 0, 0, extraBottomSpace);
+        _contentBody.PerformLayout();
+        _contentScrollHost.PerformLayout();
+    }
+
+    private void FinishActivityLogAnimation()
+    {
+        _contentBody.Padding = Padding.Empty;
+        _contentBody.PerformLayout();
+        _contentScrollHost.PerformLayout();
+        SetContentScrollY(0);
+    }
+
+    private void ApplyActivityLogPosition(bool atTop)
+    {
+        CancelActivityLogAnimation(resetScrollSpace: true);
+        _activityLogAnimationTargetAtTop = atTop;
+        SetActivityLogLayout(atTop);
+        SetContentScrollY(0);
+    }
+
+    private void SetActivityLogLayout(bool atTop)
+    {
+        _contentBody.SuspendLayout();
+        try
+        {
+            _contentBody.RowCount = 3;
+            _contentBody.RowStyles.Clear();
+            if (atTop)
+            {
+                _contentBody.SetCellPosition(_activityLogCard, new TableLayoutPanelCellPosition(0, 0));
+                _contentBody.SetCellPosition(_sourceCard, new TableLayoutPanelCellPosition(0, 1));
+                _contentBody.SetCellPosition(_settingsArea, new TableLayoutPanelCellPosition(0, 2));
+                _contentBody.RowStyles.Add(new RowStyle(SizeType.Absolute, ScaleUi(230)));
+                _contentBody.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                _contentBody.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            }
+            else
+            {
+                _contentBody.SetCellPosition(_sourceCard, new TableLayoutPanelCellPosition(0, 0));
+                _contentBody.SetCellPosition(_settingsArea, new TableLayoutPanelCellPosition(0, 1));
+                _contentBody.SetCellPosition(_activityLogCard, new TableLayoutPanelCellPosition(0, 2));
+                _contentBody.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                _contentBody.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                _contentBody.RowStyles.Add(new RowStyle(SizeType.Absolute, ScaleUi(230)));
+            }
+
+            _activityLogAtTop = atTop;
+        }
+        finally
+        {
+            _contentBody.ResumeLayout(performLayout: true);
+        }
+    }
+
+    private int GetActivityLogVirtualTop()
+    {
+        var viewportTop = _contentScrollHost
+            .PointToClient(_activityLogCard.PointToScreen(Point.Empty))
+            .Y;
+        return Math.Max(0, GetContentScrollY() + viewportTop);
+    }
+
+    private int GetContentScrollY()
+    {
+        return Math.Max(0, -_contentScrollHost.AutoScrollPosition.Y);
+    }
+
+    private void SetContentScrollY(int value)
+    {
+        var maximum = Math.Max(
+            0,
+            _contentScrollHost.VerticalScroll.Maximum
+            - _contentScrollHost.VerticalScroll.LargeChange
+            + 1);
+        _contentScrollHost.AutoScrollPosition = new Point(0, Math.Clamp(value, 0, maximum));
+    }
+
+    private int ScaleUi(int logicalPixels)
+    {
+        return (int)Math.Round(logicalPixels * DeviceDpi / 96.0);
+    }
+
+    private void CancelActivityLogAnimation(bool resetScrollSpace)
+    {
+        _activityLogAnimationGeneration++;
+        if (_activityLogAnimationTimer is not null)
+        {
+            _activityLogAnimationTimer.Stop();
+            _activityLogAnimationTimer.Dispose();
+            _activityLogAnimationTimer = null;
+        }
+
+        if (resetScrollSpace && _contentBody is not null)
+        {
+            _contentBody.Padding = Padding.Empty;
+        }
     }
 
     private void SetProgress(bool active)
@@ -2948,7 +4060,7 @@ public partial class Form1 : Form
 
         _promptedForOutputFolder = true;
         var result = MessageBox.Show(
-            "Choose a default output folder for generated audio. You can change it later in App Settings.",
+            "Choose a default output folder for generated audio. You can change it later in Source & destination.",
             "Default Output Folder",
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Information);
@@ -3076,6 +4188,19 @@ public partial class Form1 : Form
         return _runTask is { IsCompleted: false };
     }
 
+    private string? GetActiveNovelOutputPath()
+    {
+        return Volatile.Read(ref _activeNovelOutputPath);
+    }
+
+    private void SetActiveNovelOutputPath(string? path)
+    {
+        var normalizedPath = string.IsNullOrWhiteSpace(path)
+            ? null
+            : Path.TrimEndingDirectorySeparator(NormalizePathForComparison(path));
+        Volatile.Write(ref _activeNovelOutputPath, normalizedPath);
+    }
+
     private void OpenOutputFolder()
     {
         var path = _outputBox.Text.Trim();
@@ -3107,6 +4232,276 @@ public partial class Form1 : Form
         }
     }
 
+    private void OpenCharacterDirectory()
+    {
+        if (!TryResolveConfiguredNovelFolder(out var novelOutput, out var novelSlug))
+        {
+            return;
+        }
+
+        var markdownPath = NovelCharacterDirectory.GetMarkdownPath(novelOutput, novelSlug);
+        var jsonPath = NovelCharacterDirectory.GetJsonPath(novelOutput, novelSlug);
+        var path = File.Exists(markdownPath)
+            ? markdownPath
+            : File.Exists(jsonPath)
+                ? jsonPath
+                : string.Empty;
+        if (path.Length == 0)
+        {
+            MessageBox.Show(
+                this,
+                "No character directory exists for this novel yet.\n\nKiskadee creates and updates it automatically as chapters are processed. The readable list is ordered by occurrence count, with recurring characters at the top.",
+                "No Character Directory Yet",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+        }
+        catch (Exception ex) when (IsPathAccessException(ex))
+        {
+            ShowPathAccessError(
+                "Character Directory Not Accessible",
+                "Kiskadee could not open this novel's character directory.",
+                path,
+                ex);
+        }
+    }
+
+    private bool TryResolveConfiguredNovelFolder(out string novelOutput, out string novelSlug)
+    {
+        novelOutput = string.Empty;
+        novelSlug = string.Empty;
+
+        if (!Uri.TryCreate(_urlBox.Text.Trim(), UriKind.Absolute, out var startUri))
+        {
+            MessageBox.Show(
+                this,
+                "Enter a valid chapter URL first so Kiskadee can identify the novel.",
+                "Invalid URL",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return false;
+        }
+
+        var outputRoot = _outputBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(outputRoot))
+        {
+            MessageBox.Show(
+                this,
+                "Choose the audio output folder first.",
+                "Missing Output Folder",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return false;
+        }
+
+        novelSlug = ExtractNovelSlug(startUri);
+        novelOutput = Path.Combine(outputRoot, novelSlug);
+        return true;
+    }
+
+    private void OpenNovelLibrary(
+        string? requestedOutputRoot = null,
+        string? requestedNovelPath = null,
+        PhoneTransferForm? requestSource = null)
+    {
+        IWin32Window dialogOwner = requestSource is { IsDisposed: false }
+            ? requestSource
+            : this;
+
+        if (IsRunInProgress() && requestSource is null)
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "Wait for the current scraping or repair job to finish before managing novels.",
+                "Job Running",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        if (requestSource is not null
+            && (requestSource.IsDisposed
+                || !ReferenceEquals(_phoneTransferForm, requestSource)))
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "That Phone Transfer selection is no longer current. Reopen Phone Transfer and select the novel again.",
+                "Selection Expired",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        PhoneTransferForm? transferFormToClose = null;
+        if (_phoneTransferForm is { IsDisposed: false } transferForm)
+        {
+            if (transferForm.HasActiveTransfer || transferForm.HasActiveBackupAction)
+            {
+                MessageBox.Show(
+                    dialogOwner,
+                    "Wait for the current phone transfer, backup restore, or backup deletion to finish before managing novels.",
+                    "Phone Transfer Busy",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                transferForm.Activate();
+                transferForm.BringToFront();
+                return;
+            }
+
+            transferFormToClose = transferForm;
+        }
+
+        var outputRoot = string.IsNullOrWhiteSpace(requestedOutputRoot)
+            ? _outputBox.Text.Trim()
+            : requestedOutputRoot;
+        if (string.IsNullOrWhiteSpace(outputRoot))
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "Choose the audio output folder first.",
+                "Missing Output Folder",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (requestSource is not null
+            && !string.Equals(
+                Path.TrimEndingDirectorySeparator(NormalizePathForComparison(outputRoot)),
+                Path.TrimEndingDirectorySeparator(NormalizePathForComparison(requestSource.OutputRoot)),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "The requested novel does not belong to the current Phone Transfer output folder.",
+                "Novel Selection Mismatch",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (!TryPrepareWritableFolder(
+                outputRoot,
+                "Output Folder Not Accessible",
+                "Kiskadee cannot open the novel library in the selected output folder.",
+                dialogOwner))
+        {
+            return;
+        }
+
+        string? initialCheckedNovelPath = null;
+        if (!string.IsNullOrWhiteSpace(requestedNovelPath)
+            && !TryValidateDirectNovelFolder(outputRoot, requestedNovelPath, out initialCheckedNovelPath))
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "The selected novel folder is no longer available beneath the configured output folder. Refresh Phone Transfer and try again.",
+                "Novel No Longer Available",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        if (initialCheckedNovelPath is not null
+            && !NovelLibraryForm.IsRecognizedNovelDirectory(initialCheckedNovelPath))
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "The selected folder is not a recognized Kiskadee novel. Existing novels are supported when they contain a Kiskadee progress, audio-manifest, scrape-state, or ownership file.",
+                "Novel State Not Found",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            requestSource?.Activate();
+            requestSource?.BringToFront();
+            return;
+        }
+
+        var activeNovelPath = GetActiveNovelOutputPath();
+        if (initialCheckedNovelPath is not null
+            && activeNovelPath is not null
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(NormalizePathForComparison(initialCheckedNovelPath)),
+                activeNovelPath,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(
+                dialogOwner,
+                "This novel is currently being generated or repaired and cannot be deleted. Stop that job first, or select a different novel.",
+                "Novel Is In Use",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            requestSource?.Activate();
+            requestSource?.BringToFront();
+            return;
+        }
+
+        if (transferFormToClose is not null)
+        {
+            transferFormToClose.Close();
+            if (!transferFormToClose.IsDisposed)
+            {
+                transferFormToClose.Activate();
+                transferFormToClose.BringToFront();
+                return;
+            }
+        }
+
+        using var libraryForm = new NovelLibraryForm(
+            outputRoot,
+            Log,
+            protectedNovelPathProvider: GetActiveNovelOutputPath,
+            initialCheckedNovelPath: initialCheckedNovelPath);
+        libraryForm.NovelsDeleted += (_, eventArgs) =>
+        {
+            Log($"Novel library removed {eventArgs.DeletedPaths.Count:N0} novel folder(s).");
+            UpdateStorageLabel();
+        };
+        libraryForm.ShowDialog(this);
+        UpdateStorageLabel();
+    }
+
+    private static bool TryValidateDirectNovelFolder(
+        string outputRoot,
+        string requestedNovelPath,
+        out string novelPath)
+    {
+        novelPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(outputRoot)
+            || string.IsNullOrWhiteSpace(requestedNovelPath)
+            || !Path.IsPathRooted(requestedNovelPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(outputRoot));
+            var candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(requestedNovelPath));
+            var parent = Directory.GetParent(candidate);
+            if (parent is null
+                || !string.Equals(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent.FullName)),
+                    normalizedRoot,
+                    StringComparison.OrdinalIgnoreCase)
+                || !Directory.Exists(candidate))
+            {
+                return false;
+            }
+
+            novelPath = candidate;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void OpenPhoneTransfer()
     {
         var path = _outputBox.Text.Trim();
@@ -3116,8 +4511,112 @@ public partial class Form1 : Form
             return;
         }
 
-        using var transferForm = new PhoneTransferForm(path, Log);
-        transferForm.ShowDialog(this);
+        if (_phoneTransferForm is { IsDisposed: false } existingTransferForm)
+        {
+            var currentPath = Path.TrimEndingDirectorySeparator(NormalizePathForComparison(path));
+            var transferPath = Path.TrimEndingDirectorySeparator(NormalizePathForComparison(existingTransferForm.OutputRoot));
+            if (!string.Equals(currentPath, transferPath, StringComparison.OrdinalIgnoreCase))
+            {
+                existingTransferForm.Close();
+                if (!existingTransferForm.IsDisposed)
+                {
+                    existingTransferForm.Activate();
+                    existingTransferForm.BringToFront();
+                    return;
+                }
+            }
+        }
+
+        if (_phoneTransferForm is { IsDisposed: false })
+        {
+            if (_phoneTransferForm.WindowState == FormWindowState.Minimized)
+            {
+                _phoneTransferForm.WindowState = FormWindowState.Normal;
+            }
+
+            _phoneTransferForm.Activate();
+            _phoneTransferForm.BringToFront();
+            return;
+        }
+
+        var transferForm = new PhoneTransferForm(path, Log);
+        transferForm.HostProcessingActive = IsRunInProgress();
+        _phoneTransferForm = transferForm;
+        transferForm.NovelDeletionRequested += (sender, eventArgs) =>
+        {
+            if (IsDisposed
+                || Disposing
+                || !ReferenceEquals(sender, transferForm)
+                || !ReferenceEquals(_phoneTransferForm, transferForm))
+            {
+                return;
+            }
+
+            var requestedOutputRoot = transferForm.OutputRoot;
+            var requestedNovelPath = eventArgs.NovelPath;
+            var requestedNovelTitle = eventArgs.NovelTitle;
+            Log($"Opening novel deletion review requested by Phone Transfer: {requestedNovelTitle}.");
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (IsDisposed || Disposing)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        OpenNovelLibrary(
+                            requestedOutputRoot,
+                            requestedNovelPath,
+                            transferForm);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"ERROR: Could not open the novel deletion review for {requestedNovelTitle}: {ex.GetBaseException().Message}");
+                        IWin32Window errorOwner = transferForm.IsDisposed
+                            ? this
+                            : transferForm;
+                        MessageBox.Show(
+                            errorOwner,
+                            $"Kiskadee could not open the deletion review for {requestedNovelTitle}.\n\n{ex.GetBaseException().Message}",
+                            "Deletion Review Failed",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error);
+                        if (!transferForm.IsDisposed)
+                        {
+                            transferForm.Activate();
+                            transferForm.BringToFront();
+                        }
+                    }
+                }));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                Log($"ERROR: Could not queue the novel deletion review for {requestedNovelTitle}: {ex.Message}");
+                if (!IsDisposed && !Disposing)
+                {
+                    IWin32Window errorOwner = transferForm.IsDisposed
+                        ? this
+                        : transferForm;
+                    MessageBox.Show(
+                        errorOwner,
+                        "Kiskadee could not open the novel deletion review. Close and reopen Phone Transfer, then try again.",
+                        "Deletion Review Unavailable",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+            }
+        };
+        transferForm.FormClosed += (_, _) =>
+        {
+            if (ReferenceEquals(_phoneTransferForm, transferForm))
+            {
+                _phoneTransferForm = null;
+            }
+        };
+        transferForm.Show(this);
     }
 
     private async Task ShowMissingAudioAsync()
@@ -3146,7 +4645,7 @@ public partial class Form1 : Form
 
         var missingEntries = LoadAudioManifest(manifestPath)
             .OrderBy(entry => entry.ChapterIndex)
-            .Where(entry => !ManifestAudioExists(config.OutputFolder, entry))
+            .Where(entry => !ManifestAudioExists(config, entry))
             .ToList();
 
         if (missingEntries.Count == 0)
@@ -3247,6 +4746,7 @@ public partial class Form1 : Form
         _runCts = new CancellationTokenSource();
         _paused = false;
         ResetSpeechTracking();
+        SetActiveNovelOutputPath(config.OutputFolder);
         SetRunningUi(true);
         Log($"Repairing {entries.Count} missing audio file(s) for {config.NovelSlug}.");
 
@@ -3276,6 +4776,7 @@ public partial class Form1 : Form
         }
         finally
         {
+            SetActiveNovelOutputPath(null);
             SetRunningUi(false);
             SetStatus("Idle");
             _runCts.Dispose();
@@ -3293,7 +4794,13 @@ public partial class Form1 : Form
 
         var statePath = Path.Combine(config.OutputFolder, config.StateFileName);
         var manifestPath = Path.Combine(config.OutputFolder, config.ManifestFileName);
-        await using var piperSession = new PersistentPiperSession(0, config, Log);
+        await using var speechSession = CreateSpeechSynthesisSession(config, workerNumber: 0);
+        await using var aiEditorSession = await LocalAiEditorSession.TryStartAsync(
+            config.LocalAiEditor,
+            config.OutputFolder,
+            Log,
+            token);
+        await using var characterDirectory = await TryLoadCharacterDirectoryAsync(config, token);
 
         foreach (var entry in entries.OrderBy(entry => entry.ChapterIndex))
         {
@@ -3302,7 +4809,7 @@ public partial class Form1 : Form
                 token.ThrowIfCancellationRequested();
                 await WaitIfPausedAsync(token);
 
-                if (ManifestAudioExists(config.OutputFolder, entry))
+                if (ManifestAudioExists(config, entry))
                 {
                     Log($"Chapter {entry.ChapterIndex} is no longer missing; skipping.");
                     continue;
@@ -3327,28 +4834,29 @@ public partial class Form1 : Form
                 var extension = makeMp3 ? ".mp3" : ".wav";
                 var outputPath = Path.Combine(config.OutputFolder, $"chapter_{entry.ChapterIndex:0000}_{safeTitle}{extension}");
 
-                var outputLock = GetOutputFileLock(outputPath);
-                await outputLock.WaitAsync(token);
-                try
+                if (IsValidAudioFile(outputPath))
                 {
-                    if (IsValidAudioFile(outputPath))
-                    {
-                        Log($"Audio already exists for chapter {entry.ChapterIndex}; keeping {outputPath}");
-                    }
-                    else
-                    {
-                        Log($"Regenerating \"{chapter.Title}\" to {outputPath}");
-                        await WriteSpeechFileForRepairAsync(chapter.Content, outputPath, makeMp3, config, piperSession, entry.ChapterIndex, token);
-                    }
-
-                    if (!IsValidAudioFile(outputPath))
-                    {
-                        throw new InvalidOperationException($"The repaired audio file is missing or too small: {outputPath}");
-                    }
+                    Log($"Audio already exists for chapter {entry.ChapterIndex}; keeping {outputPath}");
                 }
-                finally
+                else
                 {
-                    outputLock.Release();
+                    Log($"Regenerating \"{chapter.Title}\" to {outputPath}");
+                    await WriteSpeechFileForRepairAsync(
+                        chapter.Content,
+                        outputPath,
+                        makeMp3,
+                        config,
+                        speechSession,
+                        aiEditorSession,
+                        characterDirectory,
+                        chapter.Title,
+                        entry.ChapterIndex,
+                        token);
+                }
+
+                if (!IsValidAudioFile(outputPath))
+                {
+                    throw new InvalidOperationException($"The repaired audio file is missing or too small: {outputPath}");
                 }
 
                 SaveManifestEntry(
@@ -3424,6 +4932,7 @@ public partial class Form1 : Form
     private static string CleanForTts(string text)
     {
         text = WebUtility.HtmlDecode(text ?? string.Empty).Normalize(NormalizationForm.FormKC);
+        text = text.Replace("*", string.Empty, StringComparison.Ordinal);
         text = Regex.Replace(text, @"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]", " ");
         text = Regex.Replace(text, @"[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]", string.Empty);
         text = Regex.Replace(text, @"\b(?:https?://|www\.)\S+", " ", RegexOptions.IgnoreCase);
@@ -3473,27 +4982,31 @@ public partial class Form1 : Form
         }
     }
 
-    private static AudioManifestEntry? FindFirstMissingManifestEntry(string manifestPath, string outputFolder)
+    private static AudioManifestEntry? FindFirstMissingManifestEntry(
+        string manifestPath,
+        RunConfig config)
     {
         return LoadAudioManifest(manifestPath)
             .OrderBy(entry => entry.ChapterIndex)
-            .FirstOrDefault(entry => !ManifestAudioExists(outputFolder, entry));
+            .FirstOrDefault(entry => !ManifestAudioExists(config, entry));
     }
 
-    private static bool ManifestAudioExists(string outputFolder, AudioManifestEntry entry)
+    private static bool ManifestAudioExists(RunConfig config, AudioManifestEntry entry)
     {
-        if (string.IsNullOrWhiteSpace(entry.RelativeOutputPath))
+        if (!TryResolveContainedFilePath(
+                config.OutputFolder,
+                entry.RelativeOutputPath,
+                out var outputPath))
         {
             return false;
         }
 
-        var outputPath = Path.Combine(outputFolder, entry.RelativeOutputPath);
         if (IsValidAudioFile(outputPath))
         {
             return true;
         }
 
-        var backupRoot = Path.Combine(outputFolder, TransferBackupFolderName);
+        var backupRoot = Path.Combine(config.OutputBaseFolder, TransferBackupFolderName);
         if (!Directory.Exists(backupRoot))
         {
             return false;
@@ -3501,9 +5014,67 @@ public partial class Form1 : Form
 
         try
         {
-            return Directory
-                .EnumerateFiles(backupRoot, Path.GetFileName(entry.RelativeOutputPath), SearchOption.AllDirectories)
-                .Any(IsValidAudioFile);
+            foreach (var batchPath in Directory.EnumerateDirectories(
+                         backupRoot,
+                         "*",
+                         SearchOption.TopDirectoryOnly))
+            {
+                var batch = new DirectoryInfo(batchPath);
+                if (IsActualFileSystemLink(batch))
+                {
+                    continue;
+                }
+
+                var novelBackupFolder = Path.Combine(batchPath, config.NovelSlug);
+                if (!Directory.Exists(novelBackupFolder)
+                    || IsActualFileSystemLink(new DirectoryInfo(novelBackupFolder))
+                    || !TryResolveContainedFilePath(
+                        novelBackupFolder,
+                        entry.RelativeOutputPath,
+                        out var backupPath))
+                {
+                    continue;
+                }
+
+                if (IsValidAudioFile(backupPath))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolveContainedFilePath(
+        string rootFolder,
+        string relativePath,
+        out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rootFolder)
+            || string.IsNullOrWhiteSpace(relativePath)
+            || Path.IsPathRooted(relativePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootFolder));
+            var candidate = Path.GetFullPath(Path.Combine(normalizedRoot, relativePath));
+            var rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+            if (!candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            fullPath = candidate;
+            return true;
         }
         catch
         {
@@ -3623,7 +5194,7 @@ public partial class Form1 : Form
             await Task.Delay(StableFilePollDelay, token);
         }
 
-        throw new InvalidOperationException($"Piper did not finish a stable WAV file: {path}");
+        throw new InvalidOperationException($"Speech synthesis did not finish a stable WAV file: {path}");
     }
 
     private static bool PiperOutputMatchesExpectedPath(string outputLine, string expectedPath)
@@ -3771,7 +5342,26 @@ public partial class Form1 : Form
         }
     }
 
-    private sealed class PersistentPiperSession : IAsyncDisposable
+    private sealed class BufferedScrollPanel : Panel
+    {
+        public BufferedScrollPanel()
+        {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+        }
+    }
+
+    private ISpeechSynthesisSession CreateSpeechSynthesisSession(RunConfig config, int workerNumber = -1)
+    {
+        return config.SpeechEngine switch
+        {
+            SpeechEngineKind.Windows => new WindowsSpeechSession(config.VoiceId, config.Rate, Log),
+            SpeechEngineKind.Piper => new PersistentPiperSession(workerNumber, config, Log),
+            _ => throw new InvalidOperationException($"Unsupported speech engine: {config.SpeechEngine}")
+        };
+    }
+
+    private sealed class PersistentPiperSession : ISpeechSynthesisSession
     {
         private readonly int _workerNumber;
         private readonly RunConfig _config;
@@ -3791,6 +5381,8 @@ public partial class Form1 : Form
             _config = config;
             _log = log;
         }
+
+        public string EngineDisplayName => $"Piper ({_config.VoiceDisplayName})";
 
         public async Task WriteWavAsync(string content, string wavPath, int chapterIndex, CancellationToken token)
         {
@@ -3860,7 +5452,7 @@ public partial class Form1 : Form
             var startInfo = new ProcessStartInfo
             {
                 FileName = piperPath,
-                Arguments = $"--model {Quote(_config.VoiceModelPath)} --json-input --length_scale {lengthScale.ToString(CultureInfo.InvariantCulture)} -q",
+                Arguments = $"--model {Quote(_config.VoiceId)} --json-input --length_scale {lengthScale.ToString(CultureInfo.InvariantCulture)} -q",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
@@ -3935,16 +5527,39 @@ public partial class Form1 : Form
         }
     }
 
-    private sealed record VoiceOption(string Name, string Gender, string ModelPath)
+    private sealed record SpeechEngineOption(SpeechEngineKind Kind, string DisplayName)
     {
-        public override string ToString() => $"{Name} ({Gender})";
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record VoiceOption(
+        SpeechEngineKind Engine,
+        string Name,
+        string Gender,
+        string Id,
+        string Details)
+    {
+        public override string ToString()
+        {
+            var description = string.IsNullOrWhiteSpace(Details)
+                ? Gender
+                : $"{Gender}, {Details}";
+            return $"{Name} ({description})";
+        }
+    }
+
+    private enum SpeechEngineKind
+    {
+        Windows,
+        Piper
     }
 
     private enum ButtonKind
     {
         Primary,
         Secondary,
-        Danger
+        Danger,
+        Navigation
     }
 
     private enum ScrapeStopReason
@@ -3970,7 +5585,9 @@ public partial class Form1 : Form
         int Rate,
         int Volume,
         int MaxChapters,
-        string VoiceModelPath,
+        SpeechEngineKind SpeechEngine,
+        string VoiceId,
+        string VoiceDisplayName,
         bool Resume,
         bool PreferMp3,
         bool SkipLikelyTranslatorNotes,
@@ -3995,7 +5612,7 @@ public partial class Form1 : Form
             long estimatedSpeechBytes,
             TimeSpan cleanElapsed,
             TimeSpan tempFolderElapsed,
-            TimeSpan piperElapsed,
+            TimeSpan speechElapsed,
             Stopwatch chapterTimer)
         {
             Job = job;
@@ -4007,7 +5624,7 @@ public partial class Form1 : Form
             EstimatedSpeechBytes = estimatedSpeechBytes;
             CleanElapsed = cleanElapsed;
             TempFolderElapsed = tempFolderElapsed;
-            PiperElapsed = piperElapsed;
+            SpeechElapsed = speechElapsed;
             ChapterTimer = chapterTimer;
         }
 
@@ -4020,7 +5637,7 @@ public partial class Form1 : Form
         public long EstimatedSpeechBytes { get; }
         public TimeSpan CleanElapsed { get; }
         public TimeSpan TempFolderElapsed { get; }
-        public TimeSpan PiperElapsed { get; }
+        public TimeSpan SpeechElapsed { get; }
         public TimeSpan FfmpegElapsed { get; set; }
         public TimeSpan PublishElapsed { get; set; }
         public Stopwatch ChapterTimer { get; }
@@ -4029,6 +5646,14 @@ public partial class Form1 : Form
     private sealed record ChapterCompletion(string? NextUrl);
 
     private sealed record QueuedFetchAdvance(string? CurrentUrl, int ChapterIndex, int QueuedChapterCount);
+
+    private sealed record NovelOwnershipMarker(
+        int SchemaVersion,
+        string Application,
+        string NovelSlug,
+        string StartUrl,
+        DateTimeOffset CreatedUtc,
+        DateTimeOffset UpdatedUtc);
 
     private sealed record PiperJsonInput(
         [property: JsonPropertyName("text")] string Text,

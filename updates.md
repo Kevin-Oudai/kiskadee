@@ -1,5 +1,118 @@
 # Updates
 
+## Completed In 1.29.1
+
+- Fixed `Delete Entire Novel...` doing nothing when another novel was processing or a background Phone Transfer rescan was underway.
+- Existing novels created by older Kiskadee versions are recognized from their exact progress, audio-manifest, scrape-wait, or scrape-error state files; the selected folder is checked before the deletion review opens.
+- An inactive novel can now be reviewed and deleted while a different novel is processing. The exact active novel is marked in use and rechecked as protected before every destructive stage.
+- Active transfers and backup actions now produce a clear busy message, and request/handoff failures are logged and shown instead of being silently discarded.
+- Backup deletion now owns its busy state from the first scope scan through both confirmations and completion, so the window cannot close or hand off to whole-novel deletion midway through review.
+
+## Completed In 1.29.0
+
+- Added `Delete Entire Novel...` beside the file-selection controls in Phone Transfer's `Choose audio` section.
+- The currently selected title is resolved as an exact direct novel folder, then opened pre-checked and focused in Novel Library for a clear review-and-delete flow.
+- The selection remains bound to the immutable output root used by that Phone Transfer window, so editing the main output field cannot redirect a same-named novel deletion to another folder.
+- The existing two default-No confirmations and final scope revalidation remain mandatory. Whole-novel deletion removes the marked novel folder and exact matching transfer backups while preserving other and similarly named novels.
+- The action is unavailable for loose audio files and while file scanning, secure sharing, backup restore/deletion, scraping, or Missing Audio repair is active.
+
+## Completed In 1.28.1
+
+- The universal pre-speech cleanup now strips asterisk formatting from every narration path, including Windows TTS, Piper, normal generation, queued chapters, and Missing Audio repair.
+- Sound effects such as `*thud*`, `**BAM**`, and `***CRASH!***` retain their words and punctuation but no longer send star/asterisk characters to the speech engine.
+
+## Completed In 1.28.0
+
+1. Persistent Novel Character Directory
+
+Implemented behavior:
+
+- Each novel now has durable JSON state and an occurrence-ranked Markdown character list.
+- The directory records aliases, total occurrences, chapter counts, first/last appearances, descriptions, explicit gender evidence, confidence, conflicts, and per-chapter content hashes.
+- The same unchanged chapter can be retried, resumed, or repaired without inflating counts; changed content replaces the old chapter contribution.
+- Existing flat editor glossaries are imported as unknown legacy names.
+- The directory is loaded once per novel-processing session, updated in memory chapter-by-chapter, and saved atomically with last-good recovery.
+- `Character list` opens the readable document from the main window.
+
+2. Character-Aware Local AI Editing
+
+Implemented behavior:
+
+- Every local AI editor chunk receives a bounded character-directory excerpt.
+- Characters in the current chapter are prioritized, followed by the highest-occurrence characters.
+- The prompt permits a gendered-pronoun correction only for an unambiguous referent with high-confidence explicit evidence.
+- Unknown, conflicting, or ambiguous cases remain unchanged, and gender is never inferred from a name.
+
+3. Whole-Novel Library And Deletion
+
+Implemented behavior:
+
+- `Manage Novels` displays recognized novels with title, folder, modified time, audio count, total files, size, and safety status.
+- Checked novels require two default-No confirmations that include the complete scanned file and byte scope.
+- Scope and contents are revalidated immediately before permanent deletion.
+- Deletion removes the complete novel folder and exact-name copies beneath all phone-transfer backup batches.
+- Prefix-similar novels, other data in mixed batches, and `_phone_transfer_backup` itself are preserved; empty individual batches are removed.
+- Active work, paths outside the library, real symbolic links, and junctions are blocked. OneDrive Files On-Demand placeholders remain supported.
+- New and continued novels receive a `.kiskadee-novel.json` ownership marker, and populated unrelated folders are not claimed.
+
+## Completed In 1.27.0
+
+1. Live Activity Focus
+
+Implemented behavior:
+
+- The Activity log moves smoothly to the top of the workflow when a normal run or Missing Audio repair begins.
+- Pressing Stop starts the return animation immediately without re-enabling controls before cancellation finishes.
+- Natural completion and errors also return the log to its normal position at the bottom.
+
+2. Selectable Backup Manager
+
+Implemented behavior:
+
+- Phone Transfer now displays recoverable backup batches directly with title, saved date, file count, and size.
+- Multiple batches can be selected and restored without opening a folder-selection dialog.
+- `Delete Selected` permanently removes only the confirmed selected batches.
+- Restore keeps destination collisions by adding a suffix and refreshes both the backup manager and completed-audio list.
+- OneDrive Files On-Demand backups remain usable while real symbolic links and junctions are rejected from restore and deletion paths.
+- Transfers and backup mutations cannot start over one another.
+
+## Completed In 1.26.0
+
+1. Fast And Reliable Windows Speech
+
+Implemented behavior:
+
+- Added Windows TTS using the free voices installed with Windows.
+- Windows TTS is the recommended default because it generates speech quickly and avoids neural-model babbling or repeated phrases.
+- Piper remains available as an optional neural engine.
+- Speech engine, voice, speaking rate, and MP3 volume are saved in app settings.
+- Normal chapter generation and Missing Audio repair now use the same speech-engine pipeline.
+
+2. Complete Workflow UI Redesign
+
+Implemented behavior:
+
+- Rebuilt the main window around source and destination, narration, chapter processing, activity, and library actions.
+- Added clearer hierarchy, persistent run controls, responsive scrolling, runtime engine guidance, and improved accessibility labels.
+- Made Phone Transfer modeless so Pause and Stop remain accessible during a transfer.
+- Rebuilt Phone Transfer into choose-audio, secure-download, and backup-management steps.
+
+3. Large Phone Transfer Reliability
+
+Implemented behavior:
+
+- Transfer links now expire after `60` minutes of inactivity instead of `15` minutes from link creation.
+- Expiry is suspended for the entire ZIP preparation and active download, regardless of file size.
+- Prepared ZIP files are reused for retry instead of rebuilding for every request.
+- Added HTTP byte-range responses so interrupted phone downloads can resume.
+- Added preparation/download progress, copy-link support, guarded concurrent downloads, and single completion handling.
+
+4. Missing Audio Repair Lock Fix
+
+Implemented behavior:
+
+- Removed a duplicate non-reentrant output lock that could prevent selected missing chapters from completing repair.
+
 ## Completed In 1.20.1
 
 1. TTS Audio Clarity Safeguards

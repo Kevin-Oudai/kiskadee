@@ -12,7 +12,7 @@ namespace Kiskadee;
 
 public sealed class PhoneTransferForm : Form
 {
-    private const int ShareTimeoutMinutes = 15;
+    private const int ShareInactivityTimeoutMinutes = 60;
     private const string TransferBackupFolderName = "_phone_transfer_backup";
     private const string BackupBatchTimestampFormat = "yyyyMMdd_HHmmss";
 
@@ -32,17 +32,24 @@ public sealed class PhoneTransferForm : Form
     private readonly CheckedListBox _fileList = new();
     private readonly Label _summaryLabel = new();
     private readonly Label _backupStatusLabel = new();
+    private readonly ListView _backupList = new();
     private readonly Label _statusLabel = new();
+    private readonly Label _transferDetailLabel = new();
+    private readonly Label _expiryLabel = new();
     private readonly PictureBox _qrBox = new();
     private readonly TextBox _urlBox = new();
+    private readonly ProgressBar _transferProgressBar = new();
     private readonly Button _shareButton = new();
     private readonly Button _stopButton = new();
+    private readonly Button _copyLinkButton = new();
     private readonly Button _refreshButton = new();
     private readonly Button _select50Button = new();
     private readonly Button _select100Button = new();
     private readonly Button _selectAllButton = new();
     private readonly Button _clearButton = new();
+    private readonly Button _deleteNovelButton = new();
     private readonly Button _openBackupButton = new();
+    private readonly Button _refreshBackupButton = new();
     private readonly Button _restoreBackupButton = new();
     private readonly Button _purgeBackupButton = new();
     private readonly System.Windows.Forms.Timer _shareTimeoutTimer = new();
@@ -60,16 +67,20 @@ public sealed class PhoneTransferForm : Form
     private bool _queuedFileScanForce;
     private bool _queuedFileScanPreserveChecked = true;
     private bool _isBackupActionRunning;
+    private bool _isBackupListRefreshing;
     private bool _isBulkSelectionChanging;
+    private bool _hostProcessingActive;
+    private bool _runtimeStarted;
     private int? _lastBulkSelectCount;
     private int? _pendingAutoSelectCount;
     private string? _pendingAutoSelectTitleKey;
+    private BackupSummary _backupSummary = new(0, 0, 0, null);
 
     public PhoneTransferForm(string outputRoot, Action<string> log)
     {
         _outputRoot = outputRoot;
         _log = log;
-        _shareTimeoutTimer.Interval = (int)TimeSpan.FromMinutes(ShareTimeoutMinutes).TotalMilliseconds;
+        _shareTimeoutTimer.Interval = 1000;
         _shareTimeoutTimer.Tick += ShareTimeoutTimerTick;
         _watcherDebounceTimer.Interval = 1200;
         _watcherDebounceTimer.Tick += (_, _) =>
@@ -96,6 +107,49 @@ public sealed class PhoneTransferForm : Form
 
         BuildUi();
         UpdateBackupStatus();
+    }
+
+    public string OutputRoot => _outputRoot;
+
+    public bool HasActiveTransfer => _server is not null;
+
+    public bool HasActiveBackupAction => _isBackupActionRunning;
+
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(
+        System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool HostProcessingActive
+    {
+        get => _hostProcessingActive;
+        set
+        {
+            if (_hostProcessingActive == value)
+            {
+                return;
+            }
+
+            _hostProcessingActive = value;
+            if (IsHandleCreated && InvokeRequired)
+            {
+                BeginInvoke((Action)UpdateDeleteNovelButtonState);
+                return;
+            }
+
+            UpdateDeleteNovelButtonState();
+        }
+    }
+
+    public event EventHandler<NovelDeletionRequestedEventArgs>? NovelDeletionRequested;
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (_runtimeStarted)
+        {
+            return;
+        }
+
+        _runtimeStarted = true;
         QueueFileScan(preserveChecked: false, force: true);
         StartOutputWatcher();
         _fallbackRefreshTimer.Start();
@@ -103,6 +157,36 @@ public sealed class PhoneTransferForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if (_isBackupActionRunning)
+        {
+            e.Cancel = true;
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                MessageBox.Show(
+                    this,
+                    "Wait for the backup restore or deletion to finish before closing this window.",
+                    "Backup Action In Progress",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+
+            return;
+        }
+
+        if (_server is not null && e.CloseReason == CloseReason.UserClosing)
+        {
+            var confirmation = MessageBox.Show(
+                "A secure phone transfer is still active. Closing this window will stop ZIP preparation or download progress.\n\nStop the transfer and close?",
+                "Stop Active Transfer?",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirmation != DialogResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
+        }
+
         _watcherDebounceTimer.Stop();
         _fallbackRefreshTimer.Stop();
         _outputWatcher?.Dispose();
@@ -114,46 +198,45 @@ public sealed class PhoneTransferForm : Form
     private void BuildUi()
     {
         Text = "Phone Transfer";
-        MinimumSize = new Size(900, 650);
-        Size = new Size(980, 720);
+        MinimumSize = new Size(980, 720);
+        Size = new Size(1120, 780);
         StartPosition = FormStartPosition.CenterParent;
         Font = new Font("Segoe UI", 9F);
         Icon = AppLogo.CreateIcon();
         BackColor = Color.FromArgb(244, 247, 249);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
 
         var root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 4,
-            Padding = new Padding(18),
+            ColumnCount = 1,
+            RowCount = 3,
+            Padding = new Padding(0),
             BackColor = Color.FromArgb(244, 247, 249)
         };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 94));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
         Controls.Add(root);
 
         var header = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            ColumnCount = 2,
-            Padding = new Padding(14, 12, 14, 12),
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            Padding = new Padding(24, 17, 24, 15),
             BackColor = Color.FromArgb(22, 52, 72),
-            Margin = new Padding(0, 0, 0, 10)
+            Margin = new Padding(0)
         };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 46));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         root.Controls.Add(header, 0, 0);
-        root.SetColumnSpan(header, 2);
 
         header.Controls.Add(new PictureBox
         {
-            Image = AppLogo.CreateBitmap(36),
+            Image = AppLogo.CreateBitmap(44),
             SizeMode = PictureBoxSizeMode.Zoom,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 10, 0)
@@ -171,52 +254,110 @@ public sealed class PhoneTransferForm : Form
         {
             Text = "Phone Transfer",
             AutoSize = true,
-            Font = new Font("Segoe UI Semibold", 14F, FontStyle.Bold),
+            Font = new Font("Segoe UI Semibold", 16F, FontStyle.Bold),
             ForeColor = Color.White,
             Margin = new Padding(0)
         }, 0, 0);
         headerCopy.Controls.Add(new Label
         {
-            Text = "Select a title batch, scan the private Wi-Fi link, then download one ZIP container.",
+            Text = "Choose completed audio, create a private Wi-Fi link, and download with resume support.",
             AutoSize = true,
             ForeColor = Color.FromArgb(191, 207, 216),
             Margin = new Padding(0, 3, 0, 0)
         }, 0, 1);
 
-        var filePanel = new TableLayoutPanel
+        var privacyBadge = new Label
+        {
+            Text = "PRIVATE LOCAL LINK",
+            AutoSize = true,
+            Anchor = AnchorStyles.Right,
+            BackColor = Color.FromArgb(18, 132, 121),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            Padding = new Padding(11, 7, 11, 7),
+            Margin = new Padding(16, 10, 0, 0)
+        };
+        header.Controls.Add(privacyBadge, 2, 0);
+
+        var content = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Padding = new Padding(18),
+            BackColor = Color.FromArgb(244, 247, 249),
+            Margin = new Padding(0)
+        };
+        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.Controls.Add(content, 0, 1);
+
+        var selectionCard = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 3,
-            Margin = new Padding(0),
-            Padding = new Padding(12),
+            RowCount = 5,
+            Margin = new Padding(0, 0, 12, 0),
+            Padding = new Padding(16),
             BackColor = Color.White
         };
-        filePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        filePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        filePanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.Controls.Add(filePanel, 0, 1);
+        selectionCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        selectionCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        selectionCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        selectionCard.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        selectionCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        content.Controls.Add(selectionCard, 0, 0);
 
-        var titleLabel = new Label
+        selectionCard.Controls.Add(
+            CreateStepHeader(
+                "1",
+                "Choose audio",
+                "Pick a title and select the completed files to include in one ZIP container."),
+            0,
+            0);
+
+        var titlePanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        titlePanel.Controls.Add(new Label
         {
             AutoSize = true,
             Text = "Title",
             ForeColor = Color.FromArgb(54, 69, 79),
             Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold),
             Margin = new Padding(0, 0, 0, 4)
-        };
-        filePanel.Controls.Add(titleLabel, 0, 0);
+        }, 0, 0);
 
-        _titleBox.Dock = DockStyle.Top;
+        _titleBox.Dock = DockStyle.Fill;
         _titleBox.DropDownStyle = ComboBoxStyle.DropDownList;
-        _titleBox.Margin = new Padding(0, 0, 0, 10);
+        _titleBox.Margin = new Padding(0);
+        _titleBox.AccessibleName = "Audio title";
         _titleBox.SelectedIndexChanged += TitleBoxSelectedIndexChanged;
-        filePanel.Controls.Add(_titleBox, 0, 1);
+        titlePanel.Controls.Add(_titleBox, 0, 1);
+        selectionCard.Controls.Add(titlePanel, 0, 1);
+
+        var selectionToolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            WrapContents = true,
+            BackColor = Color.White,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        selectionCard.Controls.Add(selectionToolbar, 0, 2);
 
         _fileList.Dock = DockStyle.Fill;
         _fileList.CheckOnClick = true;
         _fileList.HorizontalScrollbar = true;
         _fileList.BorderStyle = BorderStyle.FixedSingle;
+        _fileList.IntegralHeight = false;
+        _fileList.AccessibleName = "Completed audio files";
         _fileList.ItemCheck += (_, _) =>
         {
             if (!_isBulkSelectionChanging)
@@ -226,97 +367,168 @@ public sealed class PhoneTransferForm : Form
 
             BeginInvoke((Action)UpdateSelectedCountSummary);
         };
-        filePanel.Controls.Add(_fileList, 0, 2);
+        selectionCard.Controls.Add(_fileList, 0, 3);
 
-        var qrPanel = new TableLayoutPanel
+        _summaryLabel.AutoSize = true;
+        _summaryLabel.ForeColor = Color.FromArgb(22, 52, 72);
+        _summaryLabel.Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold);
+        _summaryLabel.Margin = new Padding(0, 10, 0, 0);
+        selectionCard.Controls.Add(_summaryLabel, 0, 4);
+
+        var rightColumn = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 2,
+            Margin = new Padding(0),
+            BackColor = Color.FromArgb(244, 247, 249)
+        };
+        rightColumn.RowStyles.Add(new RowStyle(SizeType.Percent, 62));
+        rightColumn.RowStyles.Add(new RowStyle(SizeType.Percent, 38));
+        content.Controls.Add(rightColumn, 1, 0);
+
+        var transferCard = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 8,
             Padding = new Padding(12),
-            Margin = new Padding(10, 0, 0, 0),
+            Margin = new Padding(0, 0, 0, 8),
             BackColor = Color.White
         };
-        qrPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        qrPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-        qrPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 270));
-        qrPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        qrPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.Controls.Add(qrPanel, 1, 1);
+        transferCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        transferCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        rightColumn.Controls.Add(transferCard, 0, 0);
 
-        _statusLabel.Text = "No active transfer.";
+        var transferHeader = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 34,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 6)
+        };
+        transferHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
+        transferHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        transferHeader.Controls.Add(new Label
+        {
+            Text = "2",
+            AutoSize = false,
+            Width = 32,
+            Height = 32,
+            BackColor = Color.FromArgb(18, 132, 121),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI Semibold", 10F, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Margin = new Padding(0, 0, 10, 0)
+        }, 0, 0);
+        transferHeader.Controls.Add(new Label
+        {
+            Text = "Secure link and download",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Font = new Font("Segoe UI Semibold", 11F, FontStyle.Bold),
+            ForeColor = Color.FromArgb(22, 52, 72),
+            Margin = new Padding(0)
+        }, 1, 0);
+        transferCard.Controls.Add(transferHeader, 0, 0);
+
+        _statusLabel.Text = "Ready to create a secure link.";
         _statusLabel.AutoSize = false;
         _statusLabel.Dock = DockStyle.Fill;
-        _statusLabel.Margin = new Padding(0, 0, 0, 8);
+        _statusLabel.Margin = new Padding(0);
         _statusLabel.ForeColor = Color.FromArgb(22, 52, 72);
-        _statusLabel.Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold);
-        qrPanel.Controls.Add(_statusLabel, 0, 0);
+        _statusLabel.Font = new Font("Segoe UI Semibold", 9.5F, FontStyle.Bold);
+        _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _statusLabel.AutoEllipsis = true;
+        transferCard.Controls.Add(_statusLabel, 0, 1);
+
+        _transferDetailLabel.Text = "The archive is prepared when the phone begins its download.";
+        _transferDetailLabel.AutoSize = false;
+        _transferDetailLabel.Dock = DockStyle.Fill;
+        _transferDetailLabel.AutoEllipsis = true;
+        _transferDetailLabel.ForeColor = Color.FromArgb(92, 108, 119);
+        _transferDetailLabel.Margin = new Padding(0, 0, 0, 2);
+        _transferDetailLabel.TextAlign = ContentAlignment.MiddleLeft;
+        transferCard.Controls.Add(_transferDetailLabel, 0, 2);
+
+        _transferProgressBar.Dock = DockStyle.Fill;
+        _transferProgressBar.Style = ProgressBarStyle.Continuous;
+        _transferProgressBar.Visible = false;
+        _transferProgressBar.Margin = new Padding(0, 2, 0, 4);
+        transferCard.Controls.Add(_transferProgressBar, 0, 3);
 
         var qrHost = new Panel
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 2, 0, 4),
+            BackColor = Color.FromArgb(250, 252, 253)
         };
         qrHost.Resize += (_, _) => CenterQrBox(qrHost);
-        qrPanel.Controls.Add(qrHost, 0, 1);
+        transferCard.Controls.Add(qrHost, 0, 4);
 
-        _qrBox.Width = 250;
-        _qrBox.Height = 250;
+        _qrBox.Width = 96;
+        _qrBox.Height = 96;
         _qrBox.BackColor = Color.White;
         _qrBox.BorderStyle = BorderStyle.FixedSingle;
-        _qrBox.Padding = new Padding(12);
+        _qrBox.Padding = new Padding(9);
         _qrBox.SizeMode = PictureBoxSizeMode.Zoom;
+        _qrBox.AccessibleName = "Secure phone transfer QR code";
         qrHost.Controls.Add(_qrBox);
         CenterQrBox(qrHost);
 
+        var linkPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0, 2, 0, 4)
+        };
+        linkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        linkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
         _urlBox.ReadOnly = true;
-        _urlBox.Dock = DockStyle.Top;
-        _urlBox.Margin = new Padding(0, 8, 0, 8);
-        qrPanel.Controls.Add(_urlBox, 0, 2);
+        _urlBox.Dock = DockStyle.Fill;
+        _urlBox.Margin = new Padding(0, 0, 8, 0);
+        _urlBox.AccessibleName = "Secure transfer link";
+        linkPanel.Controls.Add(_urlBox, 0, 0);
 
-        var note = new Label
-        {
-            AutoSize = false,
-            Dock = DockStyle.Fill,
-            Text = $"Phone and PC must be on the same Wi-Fi. The link is private-token protected and expires after {ShareTimeoutMinutes} minutes.",
-            ForeColor = SystemColors.GrayText
-        };
-        qrPanel.Controls.Add(note, 0, 3);
+        _copyLinkButton.Text = "Copy Link";
+        _copyLinkButton.Dock = DockStyle.Fill;
+        _copyLinkButton.Enabled = false;
+        StyleButton(_copyLinkButton, ButtonKind.Secondary);
+        _copyLinkButton.Margin = new Padding(0);
+        _copyLinkButton.Click += (_, _) => CopyShareLink();
+        linkPanel.Controls.Add(_copyLinkButton, 1, 0);
+        transferCard.Controls.Add(linkPanel, 0, 5);
 
-        var summaryPanel = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            ColumnCount = 1,
-            RowCount = 2,
-            Margin = new Padding(0, 10, 0, 0)
-        };
-        summaryPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        summaryPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.Controls.Add(summaryPanel, 0, 2);
-        root.SetColumnSpan(summaryPanel, 2);
+        _expiryLabel.AutoSize = false;
+        _expiryLabel.Dock = DockStyle.Fill;
+        _expiryLabel.AutoEllipsis = true;
+        _expiryLabel.Text = $"{ShareInactivityTimeoutMinutes}-minute idle timeout; active downloads never expire.";
+        _expiryLabel.ForeColor = Color.FromArgb(92, 108, 119);
+        _expiryLabel.Margin = new Padding(0, 0, 0, 4);
+        _expiryLabel.TextAlign = ContentAlignment.MiddleLeft;
+        transferCard.Controls.Add(_expiryLabel, 0, 6);
 
-        _summaryLabel.AutoSize = true;
-        _summaryLabel.Margin = new Padding(0, 0, 0, 3);
-        summaryPanel.Controls.Add(_summaryLabel, 0, 0);
-
-        _backupStatusLabel.AutoSize = true;
-        _backupStatusLabel.ForeColor = SystemColors.GrayText;
-        _backupStatusLabel.Margin = new Padding(0);
-        summaryPanel.Controls.Add(_backupStatusLabel, 0, 1);
-
-        var buttons = new FlowLayoutPanel
+        var transferActions = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            FlowDirection = FlowDirection.LeftToRight,
-            Margin = new Padding(0, 10, 0, 0)
+            WrapContents = true,
+            Margin = new Padding(0)
         };
-        root.Controls.Add(buttons, 0, 3);
-        root.SetColumnSpan(buttons, 2);
+        transferCard.Controls.Add(transferActions, 0, 7);
 
-        _shareButton.Text = "Download to Phone";
-        _shareButton.Width = 150;
+        _shareButton.Text = "Create Secure Link";
+        _shareButton.Width = 170;
         _shareButton.Height = 34;
         StyleButton(_shareButton, ButtonKind.Primary);
         _shareButton.Click += async (_, _) => await StartShareAsync();
@@ -328,65 +540,295 @@ public sealed class PhoneTransferForm : Form
         StyleButton(_stopButton, ButtonKind.Danger);
         _stopButton.Click += (_, _) => StopShare();
 
+        transferActions.Controls.AddRange([_shareButton, _stopButton]);
+
         _refreshButton.Text = "Refresh";
-        _refreshButton.Width = 95;
-        _refreshButton.Height = 34;
+        _refreshButton.Width = 84;
+        _refreshButton.Height = 30;
         StyleButton(_refreshButton, ButtonKind.Secondary);
         _refreshButton.Click += (_, _) => RefreshFiles();
 
         _select50Button.Text = "First 50";
-        _select50Button.Width = 85;
-        _select50Button.Height = 34;
+        _select50Button.Width = 78;
+        _select50Button.Height = 30;
         StyleButton(_select50Button, ButtonKind.Secondary);
         _select50Button.Click += (_, _) => SelectFirstVisibleFiles(50);
 
         _select100Button.Text = "First 100";
-        _select100Button.Width = 95;
-        _select100Button.Height = 34;
+        _select100Button.Width = 88;
+        _select100Button.Height = 30;
         StyleButton(_select100Button, ButtonKind.Secondary);
         _select100Button.Click += (_, _) => SelectFirstVisibleFiles(100);
 
-        _selectAllButton.Text = "All";
-        _selectAllButton.Width = 95;
-        _selectAllButton.Height = 34;
+        _selectAllButton.Text = "Select All";
+        _selectAllButton.Width = 86;
+        _selectAllButton.Height = 30;
         StyleButton(_selectAllButton, ButtonKind.Secondary);
         _selectAllButton.Click += (_, _) => SetAllChecked(true);
 
         _clearButton.Text = "Clear";
-        _clearButton.Width = 85;
-        _clearButton.Height = 34;
+        _clearButton.Width = 68;
+        _clearButton.Height = 30;
         StyleButton(_clearButton, ButtonKind.Secondary);
         _clearButton.Click += (_, _) => SetAllChecked(false);
 
-        _openBackupButton.Text = "Open Backup";
-        _openBackupButton.Width = 120;
-        _openBackupButton.Height = 34;
+        _deleteNovelButton.Text = "Delete Entire Novel...";
+        _deleteNovelButton.Width = 156;
+        _deleteNovelButton.Height = 30;
+        _deleteNovelButton.AccessibleName = "Delete the selected entire novel";
+        _deleteNovelButton.AccessibleDescription =
+            "Opens the guarded novel deletion flow for the currently selected title.";
+        StyleButton(_deleteNovelButton, ButtonKind.Danger);
+        _deleteNovelButton.Click += (_, _) => RequestDeleteSelectedNovel();
+
+        selectionToolbar.Controls.AddRange(
+            [_select50Button, _select100Button, _selectAllButton, _clearButton, _refreshButton, _deleteNovelButton]);
+
+        var backupCard = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 4,
+            Padding = new Padding(12),
+            Margin = new Padding(0),
+            BackColor = Color.White
+        };
+        backupCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        backupCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        backupCard.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        backupCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        rightColumn.Controls.Add(backupCard, 0, 1);
+
+        var backupHeader = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 34,
+            ColumnCount = 3,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 4)
+        };
+        backupHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
+        backupHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        backupHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
+        backupHeader.Controls.Add(new Label
+        {
+            Text = "3",
+            AutoSize = false,
+            Width = 32,
+            Height = 32,
+            BackColor = Color.FromArgb(18, 132, 121),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI Semibold", 10F, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Margin = new Padding(0, 0, 10, 0)
+        }, 0, 0);
+        backupHeader.Controls.Add(new Label
+        {
+            Text = "Backup management",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Font = new Font("Segoe UI Semibold", 11F, FontStyle.Bold),
+            ForeColor = Color.FromArgb(22, 52, 72),
+            Margin = new Padding(0)
+        }, 1, 0);
+        backupCard.Controls.Add(backupHeader, 0, 0);
+
+        _backupStatusLabel.AutoSize = false;
+        _backupStatusLabel.Dock = DockStyle.Fill;
+        _backupStatusLabel.Height = 20;
+        _backupStatusLabel.AutoEllipsis = true;
+        _backupStatusLabel.ForeColor = Color.FromArgb(92, 108, 119);
+        _backupStatusLabel.Margin = new Padding(0, 0, 0, 4);
+        _backupStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _backupStatusLabel.AccessibleName = "Backup selection summary";
+        backupCard.Controls.Add(_backupStatusLabel, 0, 1);
+
+        _refreshBackupButton.Text = "Refresh";
+        _refreshBackupButton.Dock = DockStyle.Fill;
+        _refreshBackupButton.Height = 28;
+        _refreshBackupButton.Margin = new Padding(0);
+        _refreshBackupButton.AccessibleName = "Refresh backup list";
+        StyleButton(_refreshBackupButton, ButtonKind.Secondary);
+        _refreshBackupButton.Click += (_, _) => UpdateBackupStatus();
+        backupHeader.Controls.Add(_refreshBackupButton, 2, 0);
+
+        _backupList.Dock = DockStyle.Fill;
+        _backupList.View = View.Details;
+        _backupList.CheckBoxes = true;
+        _backupList.FullRowSelect = true;
+        _backupList.GridLines = true;
+        _backupList.HideSelection = false;
+        _backupList.MultiSelect = true;
+        _backupList.ShowItemToolTips = true;
+        _backupList.BorderStyle = BorderStyle.FixedSingle;
+        _backupList.AccessibleName = "Recoverable transfer backup batches";
+        _backupList.AccessibleDescription = "Check one or more batches before using Restore Selected or Delete Selected.";
+        _backupList.Columns.Add("Title", 145);
+        _backupList.Columns.Add("Saved", 125);
+        _backupList.Columns.Add("Files", 48, HorizontalAlignment.Right);
+        _backupList.Columns.Add("Size", 74, HorizontalAlignment.Right);
+        _backupList.ItemChecked += (_, _) =>
+        {
+            if (!_isBackupListRefreshing && !IsDisposed && !Disposing)
+            {
+                BeginInvoke((Action)UpdateBackupSelectionState);
+            }
+        };
+        _backupList.SelectedIndexChanged += (_, _) => UpdateBackupSelectionState();
+        _backupList.DoubleClick += (_, _) => OpenSelectedBackupBatch();
+        _backupList.Resize += (_, _) => ResizeBackupListColumns();
+        backupCard.Controls.Add(_backupList, 0, 2);
+
+        var backupActions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0, 7, 0, 0)
+        };
+        backupCard.Controls.Add(backupActions, 0, 3);
+
+        _openBackupButton.Text = "Open Folder";
+        _openBackupButton.Width = 96;
+        _openBackupButton.Height = 32;
         StyleButton(_openBackupButton, ButtonKind.Secondary);
         _openBackupButton.Click += (_, _) => OpenTransferBackupFolder();
 
-        _restoreBackupButton.Text = "Restore Backup";
-        _restoreBackupButton.Width = 130;
-        _restoreBackupButton.Height = 34;
+        _restoreBackupButton.Text = "Restore Selected";
+        _restoreBackupButton.Width = 124;
+        _restoreBackupButton.Height = 32;
         StyleButton(_restoreBackupButton, ButtonKind.Secondary);
         _restoreBackupButton.Click += async (_, _) => await RestoreTransferBackupAsync();
 
-        _purgeBackupButton.Text = "Purge Old Backups";
-        _purgeBackupButton.Width = 145;
-        _purgeBackupButton.Height = 34;
-        StyleButton(_purgeBackupButton, ButtonKind.Secondary);
-        _purgeBackupButton.Click += async (_, _) => await PurgeOldTransferBackupsAsync();
+        _purgeBackupButton.Text = "Delete Selected";
+        _purgeBackupButton.Width = 116;
+        _purgeBackupButton.Height = 32;
+        StyleButton(_purgeBackupButton, ButtonKind.Danger);
+        _purgeBackupButton.Click += async (_, _) => await DeleteSelectedTransferBackupsAsync();
 
-        var closeButton = new Button { Text = "Close", Width = 95, Height = 34 };
+        backupActions.Controls.AddRange([_openBackupButton, _restoreBackupButton, _purgeBackupButton]);
+
+        var footer = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Padding = new Padding(18, 9, 18, 9),
+            BackColor = Color.White,
+            Margin = new Padding(0)
+        };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        root.Controls.Add(footer, 0, 2);
+        footer.Controls.Add(new Label
+        {
+            Text = "Only devices that know the private token can open this local-network link.",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            ForeColor = Color.FromArgb(92, 108, 119),
+            Margin = new Padding(0)
+        }, 0, 0);
+
+        var closeButton = new Button { Text = "Close", Width = 92, Height = 32 };
         StyleButton(closeButton, ButtonKind.Secondary);
+        closeButton.Margin = new Padding(0);
         closeButton.Click += (_, _) => Close();
+        footer.Controls.Add(closeButton, 1, 0);
+        CancelButton = closeButton;
+    }
 
-        buttons.Controls.AddRange([_shareButton, _stopButton, _refreshButton, _select50Button, _select100Button, _selectAllButton, _clearButton, _openBackupButton, _restoreBackupButton, _purgeBackupButton, closeButton]);
+    private static Control CreateStepHeader(string step, string title, string subtitle, int bottomMargin = 12)
+    {
+        var header = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, bottomMargin)
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        header.Controls.Add(new Label
+        {
+            Text = step,
+            AutoSize = false,
+            Width = 32,
+            Height = 32,
+            BackColor = Color.FromArgb(18, 132, 121),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI Semibold", 10F, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Margin = new Padding(0, 1, 10, 0)
+        }, 0, 0);
+
+        var copy = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0)
+        };
+        copy.Controls.Add(new Label
+        {
+            Text = title,
+            AutoSize = true,
+            Font = new Font("Segoe UI Semibold", 11F, FontStyle.Bold),
+            ForeColor = Color.FromArgb(22, 52, 72),
+            Margin = new Padding(0)
+        }, 0, 0);
+        copy.Controls.Add(new Label
+        {
+            Text = subtitle,
+            AutoSize = true,
+            ForeColor = Color.FromArgb(92, 108, 119),
+            MaximumSize = new Size(520, 0),
+            Margin = new Padding(0, 2, 0, 0)
+        }, 0, 1);
+        header.Controls.Add(copy, 1, 0);
+        return header;
     }
 
     private void CenterQrBox(Control host)
     {
-        _qrBox.Left = Math.Max(0, (host.ClientSize.Width - _qrBox.Width) / 2);
-        _qrBox.Top = Math.Max(0, (host.ClientSize.Height - _qrBox.Height) / 2);
+        const int maximumSize = 96;
+        const int minimumUsefulSize = 48;
+        var availableSize = Math.Min(
+            Math.Max(0, host.ClientSize.Width - 8),
+            Math.Max(0, host.ClientSize.Height - 4));
+        if (availableSize <= 0)
+        {
+            return;
+        }
+
+        var squareSize = availableSize >= minimumUsefulSize
+            ? Math.Clamp(availableSize, minimumUsefulSize, maximumSize)
+            : availableSize;
+        _qrBox.Size = new Size(squareSize, squareSize);
+        _qrBox.Padding = new Padding(Math.Clamp(squareSize / 12, 3, 9));
+        _qrBox.Left = Math.Max(0, (host.ClientSize.Width - squareSize) / 2);
+        _qrBox.Top = Math.Max(0, (host.ClientSize.Height - squareSize) / 2);
+    }
+
+    private void CopyShareLink()
+    {
+        var url = _urlBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(url);
+            _statusLabel.Text = "Secure link copied to the clipboard.";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Could Not Copy Link", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private void RefreshFiles(bool preserveChecked = true)
@@ -463,6 +905,7 @@ public sealed class PhoneTransferForm : Form
         }
 
         _isFileScanRunning = true;
+        UpdateDeleteNovelButtonState();
         if (force)
         {
             _summaryLabel.Text = "Scanning completed audio files...";
@@ -517,6 +960,7 @@ public sealed class PhoneTransferForm : Form
     private void CompleteFileScan(Task<FileScanResult> task, bool preserveChecked, bool force)
     {
         _isFileScanRunning = false;
+        UpdateDeleteNovelButtonState();
 
         if (task.IsFaulted)
         {
@@ -645,6 +1089,7 @@ public sealed class PhoneTransferForm : Form
         finally
         {
             _titleBox.SelectedIndexChanged += TitleBoxSelectedIndexChanged;
+            UpdateDeleteNovelButtonState();
         }
     }
 
@@ -664,6 +1109,103 @@ public sealed class PhoneTransferForm : Form
     private void TitleBoxSelectedIndexChanged(object? sender, EventArgs e)
     {
         ShowFilesForSelectedTitle();
+        UpdateDeleteNovelButtonState();
+    }
+
+    private void RequestDeleteSelectedNovel()
+    {
+        if (_server is not null || _isBackupActionRunning)
+        {
+            MessageBox.Show(
+                this,
+                "Wait for the active phone transfer, backup restore, or backup deletion to finish before deleting a novel.",
+                "Kiskadee Is Busy",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        if (!TryGetSelectedNovelFolder(out var novelKey, out var novelPath, out var novelTitle))
+        {
+            MessageBox.Show(
+                this,
+                "Select a novel title stored in its own output folder first. Loose audio files in the output root cannot be deleted as a novel.",
+                "No Novel Selected",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        var handler = NovelDeletionRequested;
+        if (handler is null)
+        {
+            MessageBox.Show(
+                this,
+                "Kiskadee could not open the novel deletion review. Close and reopen Phone Transfer, then try again.",
+                "Deletion Review Unavailable",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        _statusLabel.Text = $"Deletion review requested for {novelTitle}.";
+        _log($"Phone Transfer requested deletion review for novel: {novelTitle} ({novelPath})");
+        handler.Invoke(
+            this,
+            new NovelDeletionRequestedEventArgs(novelKey, novelPath, novelTitle));
+    }
+
+    private bool TryGetSelectedNovelFolder(
+        out string novelKey,
+        out string novelPath,
+        out string novelTitle)
+    {
+        novelKey = string.Empty;
+        novelPath = string.Empty;
+        novelTitle = string.Empty;
+        if (_titleBox.SelectedItem is not TransferTitleOption selectedTitle
+            || string.IsNullOrWhiteSpace(selectedTitle.Key)
+            || Path.IsPathRooted(selectedTitle.Key)
+            || selectedTitle.Key is "." or ".."
+            || selectedTitle.Key.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_outputRoot));
+            var candidate = Path.TrimEndingDirectorySeparator(
+                Path.GetFullPath(Path.Combine(normalizedRoot, selectedTitle.Key)));
+            var parent = Directory.GetParent(candidate);
+            if (parent is null
+                || !string.Equals(
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent.FullName)),
+                    normalizedRoot,
+                    StringComparison.OrdinalIgnoreCase)
+                || !Directory.Exists(candidate))
+            {
+                return false;
+            }
+
+            novelKey = selectedTitle.Key;
+            novelPath = candidate;
+            novelTitle = selectedTitle.DisplayName;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void UpdateDeleteNovelButtonState()
+    {
+        // Keep this action clickable once a real novel is selected. The click handler
+        // explains blocking transfer/backup work, while the host protects only the
+        // novel that is actively being generated or repaired. Background audio scans
+        // are read-only and must not make the button appear to ignore the user.
+        _deleteNovelButton.Enabled = TryGetSelectedNovelFolder(out _, out _, out _);
     }
 
     private TransferFileItem CreateTransferFileItem(string path)
@@ -853,7 +1395,11 @@ public sealed class PhoneTransferForm : Form
             return;
         }
 
-        _summaryLabel.Text = $"{selectedTitle.DisplayName}: {_fileList.Items.Count} audio file(s), {_fileList.CheckedItems.Count} selected.";
+        var selectedFiles = _fileList.CheckedItems.OfType<TransferFileItem>().ToList();
+        var selectedBytes = selectedFiles.Sum(file => file.Length);
+        _summaryLabel.Text =
+            $"{selectedTitle.DisplayName}: {_fileList.Items.Count} available · " +
+            $"{selectedFiles.Count} selected ({FormatBytes(selectedBytes)})";
     }
 
     private void ApplyPendingAutoSelection()
@@ -898,9 +1444,26 @@ public sealed class PhoneTransferForm : Form
 
     private async Task RestoreTransferBackupAsync()
     {
+        if (_isBackupActionRunning)
+        {
+            return;
+        }
+
         if (_server is not null)
         {
             MessageBox.Show("Stop the active transfer before restoring backup files.", "Transfer Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var selectedBatches = GetCheckedBackupBatches();
+        if (selectedBatches.Count == 0)
+        {
+            MessageBox.Show(
+                this,
+                "Check one or more backup batches in the list, then choose Restore Selected.",
+                "Select Backups To Restore",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
             return;
         }
 
@@ -913,46 +1476,49 @@ public sealed class PhoneTransferForm : Form
         }
 
         NormalizeTransferBackupBatchNames(backupRoot);
-        using var dialog = new FolderBrowserDialog
-        {
-            Description = "Choose a transfer backup batch folder to restore. Choose the backup root to restore every batch.",
-            SelectedPath = backupRoot
-        };
-
-        if (dialog.ShowDialog(this) != DialogResult.OK)
-        {
-            return;
-        }
-
         List<BackupRestoreFile> restoreFiles;
         try
         {
-            restoreFiles = GetBackupRestoreFiles(backupRoot, dialog.SelectedPath);
+            if (selectedBatches.Any(batch => !IsDirectBackupBatchPath(backupRoot, batch.Path)))
+            {
+                throw new InvalidOperationException(
+                    "One or more selected backup batches are no longer safe or are outside the backup folder. Refresh the list and try again.");
+            }
+
+            restoreFiles = selectedBatches
+                .SelectMany(batch => GetBackupRestoreFiles(backupRoot, batch.Path))
+                .GroupBy(file => file.SourcePath, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First())
+                .ToList();
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "Invalid Backup Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(ex.Message, "Invalid Backup Selection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
         if (restoreFiles.Count == 0)
         {
-            MessageBox.Show("The selected backup folder does not contain audio files.", "Nothing To Restore", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("The selected backup batches do not contain restorable audio files.", "Nothing To Restore", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            UpdateBackupStatus();
             return;
         }
 
         var confirmation = MessageBox.Show(
-            $"Restore {restoreFiles.Count} file(s), {FormatBytes(restoreFiles.Sum(file => file.Length))}, back into the output folder?\n\nExisting files will not be overwritten; restored duplicates get a suffix.",
-            "Restore Backup Files",
+            this,
+            $"Restore {selectedBatches.Count} selected backup batch(es), containing {restoreFiles.Count} audio file(s) ({FormatBytes(restoreFiles.Sum(file => file.Length))})?\n\n" +
+            $"{FormatBackupBatchSelection(selectedBatches)}\n\n" +
+            "Files return to the output folder and leave the backup list. Existing files are never overwritten; restored duplicates receive a numbered suffix.",
+            "Restore Selected Backups",
             MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question);
+            MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2);
         if (confirmation != DialogResult.Yes)
         {
             return;
         }
 
-        _isBackupActionRunning = true;
-        SetBackupButtonsEnabled(false);
+        SetBackupActionRunning(true);
         _statusLabel.Text = "Restoring backup files...";
 
         try
@@ -980,102 +1546,251 @@ public sealed class PhoneTransferForm : Form
         }
         finally
         {
-            _isBackupActionRunning = false;
+            SetBackupActionRunning(false);
             UpdateBackupStatus();
         }
     }
 
-    private async Task PurgeOldTransferBackupsAsync()
+    private async Task DeleteSelectedTransferBackupsAsync()
     {
+        if (_isBackupActionRunning)
+        {
+            return;
+        }
+
         if (_server is not null)
         {
-            MessageBox.Show("Stop the active transfer before purging backup files.", "Transfer Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("Stop the active transfer before deleting backup files.", "Transfer Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var selectedBatches = GetCheckedBackupBatches();
+        if (selectedBatches.Count == 0)
+        {
+            MessageBox.Show(
+                this,
+                "Check one or more backup batches in the list, then choose Delete Selected.",
+                "Select Backups To Delete",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
             return;
         }
 
         var backupRoot = GetTransferBackupRoot();
         if (!Directory.Exists(backupRoot) || !HasTransferBackupFiles())
         {
-            MessageBox.Show("There are no transfer backup files to purge.", "Backup Empty", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("There are no transfer backup files to delete.", "Backup Empty", MessageBoxButtons.OK, MessageBoxIcon.Information);
             UpdateBackupStatus();
             return;
         }
 
-        NormalizeTransferBackupBatchNames(backupRoot);
-        var cutoff = DateTime.Now.AddDays(-30);
-        var oldBatches = await Task.Run(() => GetOldBackupBatches(backupRoot, cutoff));
-        if (oldBatches.Count == 0)
-        {
-            MessageBox.Show("No backup batches are older than 30 days.", "Nothing To Purge", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var fileCount = oldBatches.Sum(batch => batch.FileCount);
-        var totalBytes = oldBatches.Sum(batch => batch.TotalBytes);
-        var confirmation = MessageBox.Show(
-            $"Permanently delete {oldBatches.Count} backup batch(es) older than 30 days?\n\nThis removes {fileCount} file(s), {FormatBytes(totalBytes)}, from {TransferBackupFolderName}.",
-            "Purge Old Backup Files",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning);
-        if (confirmation != DialogResult.Yes)
-        {
-            return;
-        }
-
-        _isBackupActionRunning = true;
-        SetBackupButtonsEnabled(false);
-        _statusLabel.Text = "Purging old backup batches...";
+        SetBackupActionRunning(true);
+        _statusLabel.Text = "Reviewing selected backup batches...";
 
         try
         {
-            var result = await Task.Run(() => PurgeBackupBatches(backupRoot, oldBatches));
+            NormalizeTransferBackupBatchNames(backupRoot);
+            var selectedPaths = selectedBatches
+                .Select(batch => Path.GetFullPath(batch.Path))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var currentBatches = await Task.Run(() => GetBackupBatches(backupRoot)
+                .Where(batch => selectedPaths.Contains(Path.GetFullPath(batch.Path)))
+                .ToList());
+            if (currentBatches.Count == 0)
+            {
+                MessageBox.Show("The selected backup batches no longer exist.", "Nothing To Delete", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _statusLabel.Text = "Selected backup batches no longer exist.";
+                return;
+            }
+
+            var fileCount = currentBatches.Sum(batch => batch.DeletionFileCount);
+            var totalBytes = currentBatches.Sum(batch => batch.DeletionTotalBytes);
+            var confirmation = MessageBox.Show(
+                this,
+                $"Permanently delete {currentBatches.Count} selected backup batch(es), including all {fileCount} stored file(s) ({FormatBytes(totalBytes)})?\n\n" +
+                $"{FormatBackupBatchSelection(currentBatches)}\n\nThis cannot be undone.",
+                "Delete Selected Backups?",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirmation != DialogResult.Yes)
+            {
+                _statusLabel.Text = "Backup deletion cancelled.";
+                return;
+            }
+
+            var finalConfirmation = MessageBox.Show(
+                this,
+                $"Final confirmation: permanently delete the {currentBatches.Count} selected backup batch(es) now?\n\nThe audio files cannot be restored after deletion.",
+                "Confirm Permanent Deletion",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (finalConfirmation != DialogResult.Yes)
+            {
+                _statusLabel.Text = "Backup deletion cancelled.";
+                return;
+            }
+
+            _statusLabel.Text = "Deleting selected backup batches...";
+            var result = await Task.Run(() => PurgeBackupBatches(backupRoot, currentBatches));
+            RefreshFiles(preserveChecked: true);
             UpdateBackupStatus();
 
-            _statusLabel.Text = $"Purged {result.PurgedCount} old backup batch(es).";
-            _log($"Phone transfer backup purge completed: {result.PurgedCount} batch(es), {result.FileCount} file(s), {FormatBytes(result.TotalBytes)}.");
+            _statusLabel.Text = $"Deleted {result.PurgedCount} selected backup batch(es).";
+            _log($"Phone transfer backup deletion completed: {result.PurgedCount} batch(es), {result.FileCount} file(s), {FormatBytes(result.TotalBytes)}.");
 
             if (result.Failures.Count > 0)
             {
                 MessageBox.Show(
                     string.Join(Environment.NewLine, result.Failures.Take(20)),
-                    "Some Backup Batches Were Not Purged",
+                    "Some Backup Batches Were Not Deleted",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
             }
         }
         catch (Exception ex)
         {
-            _statusLabel.Text = "Could not purge backup files.";
-            MessageBox.Show(ex.Message, "Purge Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            _statusLabel.Text = "Could not delete backup files.";
+            MessageBox.Show(ex.Message, "Delete Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
-            _isBackupActionRunning = false;
+            SetBackupActionRunning(false);
             UpdateBackupStatus();
         }
     }
 
     private void UpdateBackupStatus()
     {
-        var summary = GetTransferBackupSummary();
-        if (!string.IsNullOrWhiteSpace(summary.ErrorMessage))
+        if (_isBackupActionRunning)
         {
-            _backupStatusLabel.Text = $"Backup: could not scan ({summary.ErrorMessage})";
+            return;
+        }
+
+        var backupRoot = GetTransferBackupRoot();
+        List<BackupBatchInfo> batches;
+        try
+        {
+            batches = Directory.Exists(backupRoot)
+                ? GetBackupBatches(backupRoot)
+                : [];
+            _backupSummary = new BackupSummary(
+                batches.Sum(batch => batch.FileCount),
+                batches.Sum(batch => batch.TotalBytes),
+                batches.Count,
+                null);
+        }
+        catch (Exception ex)
+        {
+            batches = [];
+            _backupSummary = new BackupSummary(0, 0, 0, ex.Message);
+        }
+
+        PopulateBackupList(batches);
+        if (!string.IsNullOrWhiteSpace(_backupSummary.ErrorMessage))
+        {
+            _backupStatusLabel.Text = $"Could not scan backup: {_backupSummary.ErrorMessage}";
             SetBackupButtonsEnabled(false);
             return;
         }
 
-        _backupStatusLabel.Text = summary.FileCount == 0
-            ? "Backup: empty"
-            : $"Backup: {summary.FileCount} file(s), {FormatBytes(summary.TotalBytes)} in {summary.BatchCount} batch(es).";
+        UpdateBackupSelectionState();
+    }
 
-        SetBackupButtonsEnabled(_server is null && !_isBackupActionRunning && summary.FileCount > 0);
+    private void PopulateBackupList(IReadOnlyList<BackupBatchInfo> batches)
+    {
+        var checkedPaths = _backupList.Items
+            .Cast<ListViewItem>()
+            .Where(item => item.Checked && item.Tag is BackupBatchInfo)
+            .Select(item => ((BackupBatchInfo)item.Tag!).Path)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var selectedPaths = _backupList.SelectedItems
+            .Cast<ListViewItem>()
+            .Where(item => item.Tag is BackupBatchInfo)
+            .Select(item => ((BackupBatchInfo)item.Tag!).Path)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        _isBackupListRefreshing = true;
+        _backupList.BeginUpdate();
+        try
+        {
+            _backupList.Items.Clear();
+            foreach (var batch in batches
+                         .OrderByDescending(batch => batch.BatchTime)
+                         .ThenBy(batch => batch.Path, StringComparer.OrdinalIgnoreCase))
+            {
+                var item = new ListViewItem(GetBackupBatchDisplayName(batch.Path))
+                {
+                    Tag = batch,
+                    Checked = checkedPaths.Contains(batch.Path),
+                    Selected = selectedPaths.Contains(batch.Path),
+                    ToolTipText = $"{Path.GetFileName(batch.Path)}\n{batch.FileCount} audio file(s), {FormatBytes(batch.TotalBytes)}"
+                };
+                item.SubItems.Add(batch.BatchTime.ToString("yyyy-MM-dd h:mm tt", CultureInfo.CurrentCulture));
+                item.SubItems.Add(batch.FileCount.ToString(CultureInfo.CurrentCulture));
+                item.SubItems.Add(FormatBytes(batch.TotalBytes));
+                _backupList.Items.Add(item);
+            }
+        }
+        finally
+        {
+            _backupList.EndUpdate();
+            _isBackupListRefreshing = false;
+        }
+
+        ResizeBackupListColumns();
+    }
+
+    private void UpdateBackupSelectionState()
+    {
+        if (_isBackupListRefreshing || IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        var canManage = _server is null && !_isBackupActionRunning;
+        var selectedBatches = GetCheckedBackupBatches();
+        var hasSelection = selectedBatches.Count > 0;
+        var hasBackups = _backupSummary.FileCount > 0;
+
+        _backupList.Enabled = canManage && hasBackups;
+        _openBackupButton.Enabled = canManage;
+        _refreshBackupButton.Enabled = canManage;
+        _restoreBackupButton.Enabled = canManage && hasSelection;
+        _purgeBackupButton.Enabled = canManage && hasSelection;
+
+        if (!string.IsNullOrWhiteSpace(_backupSummary.ErrorMessage))
+        {
+            _backupStatusLabel.Text = $"Could not scan backup: {_backupSummary.ErrorMessage}";
+        }
+        else if (!hasBackups)
+        {
+            _backupStatusLabel.Text = "No recoverable audio backups.";
+        }
+        else if (hasSelection)
+        {
+            _backupStatusLabel.Text =
+                $"{selectedBatches.Count} selected • " +
+                $"{selectedBatches.Sum(batch => batch.FileCount)} audio • " +
+                $"{FormatBytes(selectedBatches.Sum(batch => batch.TotalBytes))}";
+        }
+        else
+        {
+            _backupStatusLabel.Text =
+                $"{_backupSummary.BatchCount} batch(es) • {_backupSummary.FileCount} audio • " +
+                $"{FormatBytes(_backupSummary.TotalBytes)}";
+        }
     }
 
     private void SetBackupButtonsEnabled(bool enabled)
     {
-        _restoreBackupButton.Enabled = enabled;
-        _purgeBackupButton.Enabled = enabled;
+        _backupList.Enabled = enabled;
+        _openBackupButton.Enabled = enabled;
+        _refreshBackupButton.Enabled = enabled;
+        var hasSelection = GetCheckedBackupBatches().Count > 0;
+        _restoreBackupButton.Enabled = enabled && hasSelection;
+        _purgeBackupButton.Enabled = enabled && hasSelection;
     }
 
     private bool HasTransferBackupFiles()
@@ -1085,7 +1800,7 @@ public sealed class PhoneTransferForm : Form
             var backupRoot = GetTransferBackupRoot();
             return Directory.Exists(backupRoot)
                 && NormalizeTransferBackupBatchNames(backupRoot)
-                && Directory.EnumerateFiles(backupRoot, "*", SearchOption.AllDirectories).Any();
+                && GetBackupBatches(backupRoot).Count > 0;
         }
         catch
         {
@@ -1093,38 +1808,85 @@ public sealed class PhoneTransferForm : Form
         }
     }
 
-    private BackupSummary GetTransferBackupSummary()
+    private List<BackupBatchInfo> GetCheckedBackupBatches()
+    {
+        return _backupList.CheckedItems
+            .Cast<ListViewItem>()
+            .Select(item => item.Tag)
+            .OfType<BackupBatchInfo>()
+            .ToList();
+    }
+
+    private void OpenSelectedBackupBatch()
     {
         var backupRoot = GetTransferBackupRoot();
-        if (!Directory.Exists(backupRoot))
+        var selectedBatch = _backupList.SelectedItems
+            .Cast<ListViewItem>()
+            .Select(item => item.Tag)
+            .OfType<BackupBatchInfo>()
+            .FirstOrDefault();
+        var folder = selectedBatch is not null && IsDirectBackupBatchPath(backupRoot, selectedBatch.Path)
+            ? selectedBatch.Path
+            : backupRoot;
+        Directory.CreateDirectory(folder);
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
         {
-            return new BackupSummary(0, 0, 0, null);
+            FileName = folder,
+            UseShellExecute = true
+        });
+    }
+
+    private void ResizeBackupListColumns()
+    {
+        if (_backupList.Columns.Count != 4 || _backupList.ClientSize.Width <= 0)
+        {
+            return;
         }
 
-        try
+        const int savedWidth = 125;
+        const int filesWidth = 48;
+        const int sizeWidth = 74;
+        var titleWidth = Math.Max(90, _backupList.ClientSize.Width - savedWidth - filesWidth - sizeWidth - 5);
+        _backupList.Columns[0].Width = titleWidth;
+        _backupList.Columns[1].Width = savedWidth;
+        _backupList.Columns[2].Width = filesWidth;
+        _backupList.Columns[3].Width = sizeWidth;
+    }
+
+    private static string GetBackupBatchDisplayName(string batchPath)
+    {
+        var folderName = Path.GetFileName(batchPath);
+        var match = Regex.Match(
+            folderName,
+            @"^(?<title>.+?)\s+-\s+\d{8}_\d{6}(?:-\d+)?$",
+            RegexOptions.CultureInvariant);
+        return match.Success
+            ? match.Groups["title"].Value
+            : folderName;
+    }
+
+    private static string FormatBackupBatchSelection(IReadOnlyList<BackupBatchInfo> batches)
+    {
+        const int maxNames = 5;
+        var lines = batches
+            .Take(maxNames)
+            .Select(batch => $"• {GetBackupBatchDisplayName(batch.Path)} — {batch.BatchTime:g}")
+            .ToList();
+        if (batches.Count > maxNames)
         {
-            NormalizeTransferBackupBatchNames(backupRoot);
-
-            var fileCount = 0;
-            long totalBytes = 0;
-
-            foreach (var file in Directory.EnumerateFiles(backupRoot, "*", SearchOption.AllDirectories))
-            {
-                fileCount++;
-                totalBytes += GetFileLength(file);
-            }
-
-            var batchCount = Directory.EnumerateDirectories(backupRoot).Count();
-            return new BackupSummary(fileCount, totalBytes, batchCount, null);
+            lines.Add($"• …and {batches.Count - maxNames} more");
         }
-        catch (Exception ex)
-        {
-            return new BackupSummary(0, 0, 0, ex.Message);
-        }
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     private List<BackupRestoreFile> GetBackupRestoreFiles(string backupRoot, string selectedPath)
     {
+        if (!IsSafeBackupRootPath(backupRoot))
+        {
+            throw new InvalidOperationException("The transfer backup folder is linked to another location.");
+        }
+
         if (!Directory.Exists(selectedPath))
         {
             throw new DirectoryNotFoundException("The selected backup folder does not exist.");
@@ -1136,6 +1898,7 @@ public sealed class PhoneTransferForm : Form
         }
 
         return GetSelectedBackupBatchRoots(backupRoot, selectedPath)
+            .Where(batchRoot => IsDirectBackupBatchPath(backupRoot, batchRoot))
             .SelectMany(batchRoot => Directory
                 .EnumerateFiles(batchRoot, "*", SearchOption.AllDirectories)
                 .Where(path => AudioExtensions.Contains(Path.GetExtension(path)))
@@ -1173,9 +1936,10 @@ public sealed class PhoneTransferForm : Form
         {
             try
             {
-                if (!IsPathWithinDirectory(backupRoot, restoreFile.SourcePath))
+                if (!IsDirectBackupBatchPath(backupRoot, restoreFile.BatchRoot)
+                    || !IsPathWithinDirectory(backupRoot, restoreFile.SourcePath))
                 {
-                    failures.Add($"{restoreFile.RelativePath}: source is outside the backup folder.");
+                    failures.Add($"{restoreFile.RelativePath}: source is not in a safe backup batch.");
                     continue;
                 }
 
@@ -1192,7 +1956,20 @@ public sealed class PhoneTransferForm : Form
                     continue;
                 }
 
-                Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? _outputRoot);
+                var destinationParent = Path.GetDirectoryName(destinationPath) ?? _outputRoot;
+                if (!TryValidateDestinationAncestors(_outputRoot, destinationParent, out var destinationError))
+                {
+                    failures.Add($"{restoreFile.RelativePath}: {destinationError}");
+                    continue;
+                }
+
+                Directory.CreateDirectory(destinationParent);
+                if (!TryValidateDestinationAncestors(_outputRoot, destinationParent, out destinationError))
+                {
+                    failures.Add($"{restoreFile.RelativePath}: {destinationError}");
+                    continue;
+                }
+
                 File.Move(restoreFile.SourcePath, destinationPath);
                 restoredCount++;
 
@@ -1207,42 +1984,58 @@ public sealed class PhoneTransferForm : Form
         return new BackupRestoreResult(restoredCount, failures);
     }
 
-    private static List<BackupBatchInfo> GetOldBackupBatches(string backupRoot, DateTime cutoff)
+    private static List<BackupBatchInfo> GetBackupBatches(string backupRoot)
     {
-        if (!Directory.Exists(backupRoot))
+        if (!IsSafeBackupRootPath(backupRoot)
+            || !NormalizeTransferBackupBatchNames(backupRoot))
         {
             return [];
         }
 
         var batches = new List<BackupBatchInfo>();
-        NormalizeTransferBackupBatchNames(backupRoot);
 
         foreach (var batchPath in Directory.EnumerateDirectories(backupRoot))
         {
-            if (!IsPathWithinDirectory(backupRoot, batchPath) || IsSameDirectory(backupRoot, batchPath))
+            if (!IsDirectBackupBatchPath(backupRoot, batchPath))
             {
                 continue;
             }
 
             var batchTime = GetBackupBatchTime(batchPath);
-            if (batchTime >= cutoff)
+            var fileCount = 0;
+            long totalBytes = 0;
+            var deletionFileCount = 0;
+            long deletionTotalBytes = 0;
+            foreach (var file in Directory.EnumerateFiles(batchPath, "*", SearchOption.AllDirectories))
+            {
+                var length = new FileInfo(file).Length;
+                deletionFileCount++;
+                deletionTotalBytes += length;
+                if (length <= 0 || !AudioExtensions.Contains(Path.GetExtension(file)))
+                {
+                    continue;
+                }
+
+                fileCount++;
+                totalBytes += length;
+            }
+
+            if (fileCount == 0)
             {
                 continue;
             }
 
-            var fileCount = 0;
-            long totalBytes = 0;
-            foreach (var file in Directory.EnumerateFiles(batchPath, "*", SearchOption.AllDirectories))
-            {
-                fileCount++;
-                totalBytes += GetFileLength(file);
-            }
-
-            batches.Add(new BackupBatchInfo(batchPath, batchTime, fileCount, totalBytes));
+            batches.Add(new BackupBatchInfo(
+                batchPath,
+                batchTime,
+                fileCount,
+                totalBytes,
+                deletionFileCount,
+                deletionTotalBytes));
         }
 
         return batches
-            .OrderBy(batch => batch.BatchTime)
+            .OrderByDescending(batch => batch.BatchTime)
             .ToList();
     }
 
@@ -1257,9 +2050,9 @@ public sealed class PhoneTransferForm : Form
         {
             try
             {
-                if (!IsPathWithinDirectory(backupRoot, batch.Path) || IsSameDirectory(backupRoot, batch.Path))
+                if (!IsDirectBackupBatchPath(backupRoot, batch.Path))
                 {
-                    failures.Add($"{Path.GetFileName(batch.Path)}: path is outside the backup folder.");
+                    failures.Add($"{Path.GetFileName(batch.Path)}: path is not a safe backup batch.");
                     continue;
                 }
 
@@ -1267,8 +2060,8 @@ public sealed class PhoneTransferForm : Form
                 {
                     Directory.Delete(batch.Path, recursive: true);
                     purgedCount++;
-                    fileCount += batch.FileCount;
-                    totalBytes += batch.TotalBytes;
+                    fileCount += batch.DeletionFileCount;
+                    totalBytes += batch.DeletionTotalBytes;
                 }
             }
             catch (Exception ex)
@@ -1323,7 +2116,7 @@ public sealed class PhoneTransferForm : Form
 
     private static bool NormalizeTransferBackupBatchNames(string backupRoot)
     {
-        if (!Directory.Exists(backupRoot))
+        if (!IsSafeBackupRootPath(backupRoot))
         {
             return false;
         }
@@ -1334,6 +2127,11 @@ public sealed class PhoneTransferForm : Form
             {
                 try
                 {
+                    if (!IsDirectBackupBatchPath(backupRoot, batchPath))
+                    {
+                        continue;
+                    }
+
                     var folderName = Path.GetFileName(batchPath);
                     if (!IsTimestampOnlyBackupBatchName(folderName) || !TryInferBackupBatchTitle(batchPath, out var backupTitle))
                     {
@@ -1357,7 +2155,7 @@ public sealed class PhoneTransferForm : Form
         }
         catch
         {
-            return true;
+            return false;
         }
 
         return true;
@@ -1483,6 +2281,169 @@ public sealed class PhoneTransferForm : Form
         return normalizedPath.StartsWith(normalizedDirectory, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool TryValidateDestinationAncestors(
+        string outputRoot,
+        string destinationParent,
+        out string errorMessage)
+    {
+        errorMessage = string.Empty;
+        var normalizedRoot = Path.GetFullPath(outputRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var current = Path.GetFullPath(destinationParent)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (!string.Equals(normalizedRoot, current, StringComparison.OrdinalIgnoreCase)
+            && !IsPathWithinDirectory(normalizedRoot, current))
+        {
+            errorMessage = "destination parent is outside the output folder.";
+            return false;
+        }
+
+        while (true)
+        {
+            if (Directory.Exists(current))
+            {
+                var attributes = File.GetAttributes(current);
+                if (IsActualFileSystemLink(current, attributes))
+                {
+                    errorMessage =
+                        $"destination uses a linked folder ({Path.GetRelativePath(normalizedRoot, current)}).";
+                    return false;
+                }
+            }
+            else if (File.Exists(current))
+            {
+                errorMessage =
+                    $"destination folder path is occupied by a file ({Path.GetRelativePath(normalizedRoot, current)}).";
+                return false;
+            }
+
+            if (string.Equals(normalizedRoot, current, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var parent = Directory.GetParent(current);
+            if (parent is null)
+            {
+                errorMessage = "destination ancestry could not be validated.";
+                return false;
+            }
+
+            current = parent.FullName
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+    }
+
+    private static bool IsDirectBackupBatchPath(string backupRoot, string batchPath)
+    {
+        try
+        {
+            if (!IsSafeBackupRootPath(backupRoot)
+                || !Directory.Exists(batchPath)
+                || !IsPathWithinDirectory(backupRoot, batchPath)
+                || IsSameDirectory(backupRoot, batchPath))
+            {
+                return false;
+            }
+
+            var parent = Directory.GetParent(Path.GetFullPath(batchPath));
+            if (parent is null || !IsSameDirectory(backupRoot, parent.FullName))
+            {
+                return false;
+            }
+
+            var attributes = File.GetAttributes(batchPath);
+            return !IsActualFileSystemLink(batchPath, attributes)
+                && !ContainsUnsafeFileSystemLink(batchPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSafeBackupRootPath(string backupRoot)
+    {
+        try
+        {
+            if (!Directory.Exists(backupRoot))
+            {
+                return false;
+            }
+
+            var attributes = File.GetAttributes(backupRoot);
+            if (IsActualFileSystemLink(backupRoot, attributes))
+            {
+                return false;
+            }
+
+            var outputRoot = Directory.GetParent(Path.GetFullPath(backupRoot));
+            if (outputRoot is null || !Directory.Exists(outputRoot.FullName))
+            {
+                return false;
+            }
+
+            var outputAttributes = File.GetAttributes(outputRoot.FullName);
+            return !IsActualFileSystemLink(outputRoot.FullName, outputAttributes);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ContainsUnsafeFileSystemLink(string rootDirectory)
+    {
+        var pendingDirectories = new Stack<string>();
+        pendingDirectories.Push(rootDirectory);
+        while (pendingDirectories.Count > 0)
+        {
+            var directory = pendingDirectories.Pop();
+            foreach (var entry in Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.TopDirectoryOnly))
+            {
+                var attributes = File.GetAttributes(entry);
+                if (IsActualFileSystemLink(entry, attributes))
+                {
+                    return true;
+                }
+
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    pendingDirectories.Push(entry);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsActualFileSystemLink(string path, FileAttributes attributes)
+    {
+        if ((attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        FileSystemInfo info = (attributes & FileAttributes.Directory) != 0
+            ? new DirectoryInfo(path)
+            : new FileInfo(path);
+        if (info.LinkTarget is not null)
+        {
+            return true;
+        }
+
+        try
+        {
+            return info.ResolveLinkTarget(returnFinalTarget: false) is not null;
+        }
+        catch
+        {
+            // Cloud placeholder reparse points (for example OneDrive Files On-Demand)
+            // are contained entries, not filesystem links.
+            return false;
+        }
+    }
+
     private static bool IsSameDirectory(string left, string right)
     {
         var normalizedLeft = NormalizeDirectoryPath(left);
@@ -1557,6 +2518,16 @@ public sealed class PhoneTransferForm : Form
 
     private async Task StartShareAsync()
     {
+        if (_isBackupActionRunning)
+        {
+            MessageBox.Show(
+                "Wait for the backup restore or deletion to finish before creating a transfer link.",
+                "Backup Action In Progress",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
         if (_server is not null)
         {
             MessageBox.Show("Stop the current transfer before starting another one.", "Transfer Active", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1576,8 +2547,10 @@ public sealed class PhoneTransferForm : Form
             return;
         }
 
+        var selectedSize = selectedItems.Sum(item => item.Length);
         var confirmation = MessageBox.Show(
-            $"After a successful phone download, {selectedItems.Count} selected original file(s) will be moved into {TransferBackupFolderName}. Continue?",
+            $"Create a private link for {selectedItems.Count} file(s), {FormatBytes(selectedSize)}?\n\n" +
+            $"After a successful phone download, the originals will move into {TransferBackupFolderName}.",
             "Move After Transfer",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning);
@@ -1590,7 +2563,7 @@ public sealed class PhoneTransferForm : Form
         {
             ProgramStorageBudget.EnsureWithinBudget(
                 _outputRoot,
-                selectedItems.Sum(item => item.Length),
+                selectedSize,
                 "create phone transfer ZIP container");
 
             SetTransferControls(active: true);
@@ -1599,16 +2572,24 @@ public sealed class PhoneTransferForm : Form
             var bulkSelectCount = _lastBulkSelectCount.HasValue && selectedItems.Count <= _lastBulkSelectCount.Value
                 ? _lastBulkSelectCount
                 : null;
-            _activePayload = CreatePayload(selectedItems, archiveTitle, selectedTitle?.Key, bulkSelectCount);
+            var payload = CreatePayload(selectedItems, archiveTitle, selectedTitle?.Key, bulkSelectCount);
+            _activePayload = payload;
             var token = CreateToken();
             var ipAddress = GetLocalIPv4Address();
-            _server = TransferServer.Start(_activePayload, token, ipAddress, _outputRoot, HandleTransferFinished);
+            _server = TransferServer.Start(
+                payload,
+                token,
+                ipAddress,
+                _outputRoot,
+                TimeSpan.FromMinutes(ShareInactivityTimeoutMinutes),
+                result => HandleTransferFinished(payload, result));
             var url = $"http://{ipAddress}:{_server.Port}/{token}/";
             _server.SetDisplayUrl(url);
             _urlBox.Text = url;
+            _copyLinkButton.Enabled = true;
             SetQrCode(url);
             _shareTimeoutTimer.Start();
-            _statusLabel.Text = $"Sharing {selectedItems.Count} file(s) as one ZIP container. Originals will move to backup after download.";
+            UpdateTransferStatus(_server.GetSnapshot());
             _log($"Phone transfer ready on private address {ipAddress}: {url}");
             await Task.CompletedTask;
         }
@@ -1661,22 +2642,42 @@ public sealed class PhoneTransferForm : Form
         return unique;
     }
 
-    private void HandleTransferFinished(TransferResult result)
+    private void HandleTransferFinished(TransferPayload payload, TransferResult result)
     {
-        if (InvokeRequired)
+        if (IsDisposed || Disposing)
         {
-            BeginInvoke(() => HandleTransferFinished(result));
             return;
         }
 
-        var payload = _activePayload;
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(() => HandleTransferFinished(payload, result));
+            }
+            catch (InvalidOperationException)
+            {
+                // The transfer window closed while the final socket write completed.
+            }
 
-        if (!result.Success || payload is null || result.Files.Count == 0)
+            return;
+        }
+
+        if (!ReferenceEquals(_activePayload, payload))
+        {
+            return;
+        }
+
+        if (!result.Success || result.Files.Count == 0)
         {
             _statusLabel.Text = $"Transfer did not finish: {result.Message}";
+            _transferDetailLabel.Text = "The prepared archive remains available. Retry from the phone before the inactivity window closes.";
             _log($"Phone transfer did not finish: {result.Message}");
             return;
         }
+
+        _statusLabel.Text = "Download finished. Moving originals into the transfer backup...";
+        _transferDetailLabel.Text = "The secure link is closing after the completed download.";
 
         try
         {
@@ -1712,6 +2713,7 @@ public sealed class PhoneTransferForm : Form
             }
 
             RefreshFiles(preserveChecked: false);
+            CloseCompletedShareLink();
             if (failedMoves.Count > 0)
             {
                 _statusLabel.Text = $"ZIP downloaded. Moved {movedCount} file(s) to backup, but {failedMoves.Count} move(s) failed.";
@@ -1728,6 +2730,7 @@ public sealed class PhoneTransferForm : Form
         }
         catch (Exception ex)
         {
+            CloseCompletedShareLink();
             _statusLabel.Text = "ZIP downloaded but could not move the selected files to backup.";
             _log($"Phone transfer backup move failed after ZIP download: {ex.Message}");
             MessageBox.Show(ex.Message, "Archive Downloaded But Files Were Not Moved", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1743,13 +2746,24 @@ public sealed class PhoneTransferForm : Form
         }
 
         var destinationPath = GetUniqueDestinationPath(Path.Combine(transferBackupFolder, relativePath));
-        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? transferBackupFolder);
+        var destinationParent = Path.GetDirectoryName(destinationPath) ?? transferBackupFolder;
+        if (!TryValidateDestinationAncestors(_outputRoot, destinationParent, out var destinationError))
+        {
+            throw new IOException($"The transfer backup path is not safe: {destinationError}");
+        }
+
+        Directory.CreateDirectory(destinationParent);
+        if (!TryValidateDestinationAncestors(_outputRoot, destinationParent, out destinationError))
+        {
+            throw new IOException($"The transfer backup path is not safe: {destinationError}");
+        }
+
         File.Move(file.SourcePath, destinationPath);
     }
 
     private static string GetUniqueDestinationPath(string destinationPath)
     {
-        if (!File.Exists(destinationPath))
+        if (!File.Exists(destinationPath) && !Directory.Exists(destinationPath))
         {
             return destinationPath;
         }
@@ -1761,13 +2775,20 @@ public sealed class PhoneTransferForm : Form
         for (var suffix = 2; suffix < 10000; suffix++)
         {
             var candidate = Path.Combine(directory, $"{name}-{suffix}{extension}");
-            if (!File.Exists(candidate))
+            if (!File.Exists(candidate) && !Directory.Exists(candidate))
             {
                 return candidate;
             }
         }
 
-        return Path.Combine(directory, $"{name}-{Guid.NewGuid():N}{extension}");
+        while (true)
+        {
+            var fallback = Path.Combine(directory, $"{name}-{Guid.NewGuid():N}{extension}");
+            if (!File.Exists(fallback) && !Directory.Exists(fallback))
+            {
+                return fallback;
+            }
+        }
     }
 
     private void StopShare()
@@ -1779,36 +2800,148 @@ public sealed class PhoneTransferForm : Form
 
         SetTransferControls(active: false);
         ClearQrCode();
-        _statusLabel.Text = "No active transfer.";
+        _statusLabel.Text = "Ready to create a secure link.";
+        _transferDetailLabel.Text = "The archive is prepared when the phone begins its download.";
+        _expiryLabel.Text = $"Links close after {ShareInactivityTimeoutMinutes} minutes without activity. Active downloads never expire.";
+        _transferProgressBar.Visible = false;
+        _transferProgressBar.Value = 0;
         _urlBox.Clear();
+        _copyLinkButton.Enabled = false;
     }
 
     private void ShareTimeoutTimerTick(object? sender, EventArgs e)
     {
-        if (_server is null)
+        var server = _server;
+        if (server is null)
         {
             _shareTimeoutTimer.Stop();
             return;
         }
 
-        StopShare();
-        _statusLabel.Text = $"Transfer link expired after {ShareTimeoutMinutes} minutes.";
-        _log($"Phone transfer expired after {ShareTimeoutMinutes} minutes.");
+        var snapshot = server.GetSnapshot();
+        UpdateTransferStatus(snapshot);
+        if (!server.TryExpireIfInactive(DateTimeOffset.UtcNow))
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(_server, server))
+        {
+            return;
+        }
+
+        _shareTimeoutTimer.Stop();
+        _server = null;
+        _activePayload = null;
+        SetTransferControls(active: false);
+        ClearQrCode();
+        _urlBox.Clear();
+        _copyLinkButton.Enabled = false;
+        _transferProgressBar.Visible = false;
+        _transferProgressBar.Value = 0;
+        _statusLabel.Text = "Secure link expired because it was inactive.";
+        _transferDetailLabel.Text = "Select the files again and create a new private link when you are ready.";
+        _expiryLabel.Text = $"Expired after {ShareInactivityTimeoutMinutes} minutes without a request.";
+        _log($"Phone transfer expired after {ShareInactivityTimeoutMinutes} minutes of inactivity.");
+    }
+
+    private void UpdateTransferStatus(TransferServerSnapshot snapshot)
+    {
+        switch (snapshot.Phase)
+        {
+            case TransferServerPhase.PreparingArchive:
+                _statusLabel.Text = "Preparing the ZIP container...";
+                _transferDetailLabel.Text =
+                    $"{FormatBytes(snapshot.ProcessedBytes)} of {FormatBytes(snapshot.TotalBytes)} copied into the archive.";
+                break;
+            case TransferServerPhase.Downloading:
+                _statusLabel.Text = snapshot.ProcessedBytes > 0
+                    ? "Downloading to the phone..."
+                    : "Phone connected. Starting download...";
+                _transferDetailLabel.Text =
+                    $"{FormatBytes(snapshot.ProcessedBytes)} of {FormatBytes(snapshot.TotalBytes)} sent. Range resume is available.";
+                break;
+            case TransferServerPhase.RetryAvailable:
+                _statusLabel.Text = "Download interrupted. The link is ready for a retry.";
+                _transferDetailLabel.Text = string.IsNullOrWhiteSpace(snapshot.Detail)
+                    ? "Open the same link on the phone to resume or restart the download."
+                    : snapshot.Detail;
+                break;
+            case TransferServerPhase.Completed:
+                _statusLabel.Text = "Download finished. Finalizing the transfer...";
+                _transferDetailLabel.Text = "The originals are being moved into the recoverable backup.";
+                break;
+            default:
+                _statusLabel.Text = "Secure link ready. Scan the QR code to continue.";
+                _transferDetailLabel.Text =
+                    $"{_activePayload?.Files.Count ?? 0} file(s), " +
+                    $"{FormatBytes(_activePayload?.Files.Sum(file => file.Length) ?? 0)}. The ZIP is prepared on the first download request.";
+                break;
+        }
+
+        var showProgress = snapshot.Phase is TransferServerPhase.PreparingArchive or TransferServerPhase.Downloading;
+        _transferProgressBar.Visible = showProgress;
+        if (showProgress)
+        {
+            var percent = snapshot.TotalBytes <= 0
+                ? 0
+                : (int)Math.Clamp(snapshot.ProcessedBytes * 100.0 / snapshot.TotalBytes, 0, 100);
+            _transferProgressBar.Value = percent;
+        }
+
+        if (snapshot.IsBusy)
+        {
+            _expiryLabel.Text = "Expiry is paused while the ZIP is being prepared or downloaded.";
+            return;
+        }
+
+        var remaining = snapshot.ExpiresAtUtc - DateTimeOffset.UtcNow;
+        if (remaining < TimeSpan.Zero)
+        {
+            remaining = TimeSpan.Zero;
+        }
+
+        _expiryLabel.Text =
+            $"Inactive link closes in {(int)remaining.TotalMinutes:00}:{remaining.Seconds:00}. " +
+            "Each valid request refreshes the 60-minute window.";
+    }
+
+    private void CloseCompletedShareLink()
+    {
+        _shareTimeoutTimer.Stop();
+        _server?.Dispose();
+        _server = null;
+        _activePayload = null;
+        SetTransferControls(active: false);
+        ClearQrCode();
+        _urlBox.Clear();
+        _copyLinkButton.Enabled = false;
+        _transferProgressBar.Visible = false;
+        _transferProgressBar.Value = 0;
+        _expiryLabel.Text = "Download complete. The private link is now closed.";
     }
 
     private void SetTransferControls(bool active)
     {
-        _shareButton.Enabled = !active;
+        var canSelectFiles = !active && !_isBackupActionRunning;
+        _shareButton.Enabled = canSelectFiles;
         _stopButton.Enabled = active;
-        _refreshButton.Enabled = !active;
-        _select50Button.Enabled = !active;
-        _select100Button.Enabled = !active;
-        _selectAllButton.Enabled = !active;
-        _clearButton.Enabled = !active;
-        _fileList.Enabled = !active;
-        _titleBox.Enabled = !active && _titleBox.Items.Count > 0;
-        _openBackupButton.Enabled = !active;
-        SetBackupButtonsEnabled(!active && !_isBackupActionRunning && HasTransferBackupFiles());
+        _refreshButton.Enabled = canSelectFiles;
+        _select50Button.Enabled = canSelectFiles;
+        _select100Button.Enabled = canSelectFiles;
+        _selectAllButton.Enabled = canSelectFiles;
+        _clearButton.Enabled = canSelectFiles;
+        _fileList.Enabled = canSelectFiles;
+        _titleBox.Enabled = canSelectFiles && _titleBox.Items.Count > 0;
+        _copyLinkButton.Enabled = active && !string.IsNullOrWhiteSpace(_urlBox.Text);
+        SetBackupButtonsEnabled(canSelectFiles && HasTransferBackupFiles());
+        UpdateDeleteNovelButtonState();
+    }
+
+    private void SetBackupActionRunning(bool running)
+    {
+        _isBackupActionRunning = running;
+        SetTransferControls(_server is not null);
     }
 
     private void SetQrCode(string url)
@@ -1930,13 +3063,36 @@ public sealed class PhoneTransferForm : Form
 
     private sealed record BackupRestoreResult(int RestoredCount, List<string> Failures);
 
-    private sealed record BackupBatchInfo(string Path, DateTime BatchTime, int FileCount, long TotalBytes);
+    private sealed record BackupBatchInfo(
+        string Path,
+        DateTime BatchTime,
+        int FileCount,
+        long TotalBytes,
+        int DeletionFileCount,
+        long DeletionTotalBytes);
 
     private sealed record BackupPurgeResult(int PurgedCount, int FileCount, long TotalBytes, List<string> Failures);
 
     private sealed record TransferPayload(List<TransferDownload> Files, string ArchiveName, string? TitleKey, int? BulkSelectCount, string BackupTitle);
 
     private sealed record TransferResult(bool Success, string Message, IReadOnlyList<TransferDownload> Files);
+
+    private enum TransferServerPhase
+    {
+        Waiting,
+        PreparingArchive,
+        Downloading,
+        RetryAvailable,
+        Completed
+    }
+
+    private sealed record TransferServerSnapshot(
+        TransferServerPhase Phase,
+        long ProcessedBytes,
+        long TotalBytes,
+        DateTimeOffset ExpiresAtUtc,
+        bool IsBusy,
+        string Detail);
 
     private sealed class TransferDownload(string id, string sourcePath, string displayName, string downloadName, long length)
     {
@@ -1960,39 +3116,70 @@ public sealed class PhoneTransferForm : Form
 
     private sealed class TransferServer : IDisposable
     {
+        private const int CopyBufferSize = 1024 * 1024;
+        private static readonly TimeSpan RequestHeaderTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan TransferStallTimeout = TimeSpan.FromMinutes(10);
+
         private readonly TransferPayload _payload;
         private readonly string _token;
         private readonly string _storageRoot;
+        private readonly TimeSpan _inactivityTimeout;
         private readonly Action<TransferResult> _onFinished;
-        private readonly CancellationTokenSource _cts = new();
+        private readonly CancellationTokenSource _lifetimeCts = new();
         private readonly TcpListener _listener;
-        private readonly Task _serverTask;
-        private int _disposed;
-        private string _displayUrl = string.Empty;
+        private readonly SemaphoreSlim _downloadGate = new(1, 1);
+        private readonly object _stateGate = new();
 
-        private TransferServer(TransferPayload payload, string token, IPAddress bindAddress, string storageRoot, Action<TransferResult> onFinished)
+        private int _disposed;
+        private int _completionSignaled;
+        private int _activeRequests;
+        private bool _downloadBusy;
+        private DateTimeOffset _lastActivityUtc;
+        private TransferServerPhase _phase = TransferServerPhase.Waiting;
+        private long _processedBytes;
+        private long _totalBytes;
+        private long _contiguousDeliveredBytes;
+        private string _detail = string.Empty;
+        private string _displayUrl = string.Empty;
+        private PreparedArchive? _preparedArchive;
+
+        private TransferServer(
+            TransferPayload payload,
+            string token,
+            IPAddress bindAddress,
+            string storageRoot,
+            TimeSpan inactivityTimeout,
+            Action<TransferResult> onFinished)
         {
             _payload = payload;
             _token = token;
             _storageRoot = storageRoot;
+            _inactivityTimeout = inactivityTimeout;
             _onFinished = onFinished;
+            _lastActivityUtc = DateTimeOffset.UtcNow;
+            _totalBytes = payload.Files.Sum(file => file.Length);
             _listener = new TcpListener(bindAddress, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _serverTask = Task.Run(AcceptLoopAsync);
+            _ = Task.Run(AcceptLoopAsync);
         }
 
         public int Port { get; }
 
-        public static TransferServer Start(TransferPayload payload, string token, IPAddress bindAddress, string storageRoot, Action<TransferResult> onFinished)
+        public static TransferServer Start(
+            TransferPayload payload,
+            string token,
+            IPAddress bindAddress,
+            string storageRoot,
+            TimeSpan inactivityTimeout,
+            Action<TransferResult> onFinished)
         {
-            var files = payload.Files;
-            if (files.Count == 0)
+            if (payload.Files.Count == 0)
             {
                 throw new InvalidOperationException("No files were selected for transfer.");
             }
 
-            foreach (var file in files)
+            foreach (var file in payload.Files)
             {
                 if (!File.Exists(file.SourcePath))
                 {
@@ -2000,12 +3187,57 @@ public sealed class PhoneTransferForm : Form
                 }
             }
 
-            return new TransferServer(payload, token, bindAddress, storageRoot, onFinished);
+            if (inactivityTimeout <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(inactivityTimeout));
+            }
+
+            return new TransferServer(payload, token, bindAddress, storageRoot, inactivityTimeout, onFinished);
         }
 
         public void SetDisplayUrl(string url)
         {
-            _displayUrl = url;
+            lock (_stateGate)
+            {
+                _displayUrl = url;
+            }
+        }
+
+        public TransferServerSnapshot GetSnapshot()
+        {
+            lock (_stateGate)
+            {
+                return new TransferServerSnapshot(
+                    _phase,
+                    _processedBytes,
+                    _totalBytes,
+                    _lastActivityUtc + _inactivityTimeout,
+                    _downloadBusy,
+                    _detail);
+            }
+        }
+
+        public bool TryExpireIfInactive(DateTimeOffset nowUtc)
+        {
+            lock (_stateGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0
+                    || _phase == TransferServerPhase.Completed
+                    || _downloadBusy
+                    || _activeRequests > 0
+                    || nowUtc < _lastActivityUtc + _inactivityTimeout)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
+                {
+                    return false;
+                }
+            }
+
+            StopCore();
+            return true;
         }
 
         public void Dispose()
@@ -2015,13 +3247,18 @@ public sealed class PhoneTransferForm : Form
                 return;
             }
 
+            StopCore();
+        }
+
+        private void StopCore()
+        {
             try
             {
-                _cts.Cancel();
+                _lifetimeCts.Cancel();
             }
             catch (ObjectDisposedException)
             {
-                return;
+                // The source is intentionally retained until all client work exits.
             }
 
             try
@@ -2030,21 +3267,24 @@ public sealed class PhoneTransferForm : Form
             }
             catch
             {
-                // Listener may already be stopped after a successful transfer.
+                // Listener may already be stopped after a completed or expired link.
             }
 
-            _cts.Dispose();
+            CleanupPreparedArchive();
         }
 
         private async Task AcceptLoopAsync()
         {
-            while (!_cts.IsCancellationRequested)
+            while (!_lifetimeCts.IsCancellationRequested)
             {
                 TcpClient? client = null;
                 try
                 {
-                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
-                    _ = Task.Run(() => ProcessClientAsync(client), _cts.Token);
+                    client = await _listener.AcceptTcpClientAsync(_lifetimeCts.Token);
+                    client.NoDelay = true;
+                    client.SendBufferSize = CopyBufferSize;
+                    _ = ProcessClientAsync(client);
+                    client = null;
                 }
                 catch (OperationCanceledException)
                 {
@@ -2065,58 +3305,121 @@ public sealed class PhoneTransferForm : Form
 
         private async Task ProcessClientAsync(TcpClient client)
         {
-            using (client)
+            if (!TryBeginRequest())
             {
-                using var stream = client.GetStream();
+                client.Dispose();
+                return;
+            }
 
+            var refreshActivity = false;
+            using (client)
+            using (var stream = client.GetStream())
+            {
                 try
                 {
-                    var requestLine = await ReadRequestLineAsync(stream, _cts.Token);
-                    if (string.IsNullOrWhiteSpace(requestLine))
+                    using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+                    requestCts.CancelAfter(RequestHeaderTimeout);
+                    var request = await ReadRequestAsync(stream, requestCts.Token);
+                    if (request is null)
                     {
                         return;
                     }
 
-                    await DrainHeadersAsync(stream, _cts.Token);
-                    var requestParts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                    if (requestParts.Length < 2 || !string.Equals(requestParts[0], "GET", StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(request.Method, "GET", StringComparison.OrdinalIgnoreCase))
                     {
-                        await WriteTextResponseAsync(stream, "405 Method Not Allowed", "Only GET is supported.", _cts.Token);
+                        await WriteTextResponseAsync(stream, "405 Method Not Allowed", "Only GET is supported.", _lifetimeCts.Token);
                         return;
                     }
 
-                    var path = requestParts[1].Split('?', 2)[0];
-                    if (path == "/favicon.ico")
+                    if (request.Path == "/favicon.ico")
                     {
-                        await WriteTextResponseAsync(stream, "404 Not Found", "Not found.", _cts.Token);
+                        await WriteTextResponseAsync(stream, "404 Not Found", "Not found.", _lifetimeCts.Token);
                         return;
                     }
 
                     var expectedRoot = $"/{_token}/";
-                    if (path == $"/{_token}" || path == expectedRoot)
+                    if (request.Path == $"/{_token}" || request.Path == expectedRoot)
                     {
-                        await WriteLandingPageAsync(stream, _cts.Token);
+                        refreshActivity = true;
+                        RefreshActivity();
+                        await WriteLandingPageAsync(stream, _lifetimeCts.Token);
                         return;
                     }
 
-                    if (path != $"/{_token}/download")
+                    if (request.Path != $"/{_token}/download")
                     {
-                        await WriteTextResponseAsync(stream, "404 Not Found", "This transfer link is not valid.", _cts.Token);
+                        await WriteTextResponseAsync(stream, "404 Not Found", "This transfer link is not valid.", _lifetimeCts.Token);
                         return;
                     }
 
-                    var sentFiles = await SendZipArchiveAsync(stream, _cts.Token);
-                    if (sentFiles.Count > 0)
+                    refreshActivity = true;
+                    RefreshActivity();
+                    if (Volatile.Read(ref _completionSignaled) != 0)
                     {
-                        _onFinished(new TransferResult(true, "Archive download finished.", sentFiles));
+                        await WriteTextResponseAsync(stream, "410 Gone", "This transfer has already completed.", _lifetimeCts.Token);
+                        return;
+                    }
+
+                    var sendResult = await SendZipArchiveAsync(stream, request.Headers, _lifetimeCts.Token);
+                    if (sendResult.Completed
+                        && Interlocked.CompareExchange(ref _completionSignaled, 1, 0) == 0)
+                    {
+                        SetPhase(TransferServerPhase.Completed, sendResult.ArchiveLength, sendResult.ArchiveLength, string.Empty);
+                        _onFinished(new TransferResult(true, "Archive download finished.", sendResult.Files));
                     }
                 }
-                catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+                catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
                 {
-                    if (!_cts.IsCancellationRequested)
+                    // Manual stop, form close, or idle expiry intentionally ends the request.
+                }
+                catch (Exception ex)
+                {
+                    if (!_lifetimeCts.IsCancellationRequested)
                     {
-                        _onFinished(new TransferResult(false, ex.Message, []));
+                        SetRetryAvailable($"The connection ended before the download finished: {ex.GetBaseException().Message}");
+                        _onFinished(new TransferResult(false, ex.GetBaseException().Message, []));
                     }
+                }
+                finally
+                {
+                    EndRequest(refreshActivity);
+                }
+            }
+        }
+
+        private bool TryBeginRequest()
+        {
+            lock (_stateGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return false;
+                }
+
+                _activeRequests++;
+                return true;
+            }
+        }
+
+        private void EndRequest(bool refreshActivity)
+        {
+            lock (_stateGate)
+            {
+                _activeRequests = Math.Max(0, _activeRequests - 1);
+                if (refreshActivity && Volatile.Read(ref _disposed) == 0)
+                {
+                    _lastActivityUtc = DateTimeOffset.UtcNow;
+                }
+            }
+        }
+
+        private void RefreshActivity()
+        {
+            lock (_stateGate)
+            {
+                if (Volatile.Read(ref _disposed) == 0)
+                {
+                    _lastActivityUtc = DateTimeOffset.UtcNow;
                 }
             }
         }
@@ -2128,94 +3431,345 @@ public sealed class PhoneTransferForm : Form
                 .ToList();
             var archiveUrl = $"/{_token}/download";
             var archiveName = WebUtility.HtmlEncode(_payload.ArchiveName);
-            var disabled = availableFiles.Count == 0 ? " disabled" : string.Empty;
             var selectedCount = availableFiles.Count;
             var totalSize = WebUtility.HtmlEncode(FormatBytes(availableFiles.Sum(file => file.Length)));
+            string displayUrl;
+            lock (_stateGate)
+            {
+                displayUrl = WebUtility.HtmlEncode(_displayUrl);
+            }
+
+            var downloadControl = availableFiles.Count == 0
+                ? "<div class=\"unavailable\">The selected files are no longer available.</div>"
+                : $$"""
+                    <a class="download" href="{{archiveUrl}}">
+                        Download ZIP
+                        <span>{{archiveName}}</span>
+                    </a>
+                    """;
             var html = $$"""
                 <!doctype html>
-                <html>
+                <html lang="en">
                 <head>
                     <meta charset="utf-8">
                     <meta name="viewport" content="width=device-width, initial-scale=1">
-                    <title>Phone Transfer</title>
+                    <title>Kiskadee Phone Transfer</title>
                     <style>
-                        body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; margin: 24px; color: #111; background: #f7f7f8; }
-                        main { max-width: 560px; margin: 0 auto; }
-                        .download { display: block; padding: 17px 18px; margin: 10px 0; background: #198754; color: #fff; border-radius: 8px; text-decoration: none; font-size: 18px; font-weight: 800; text-align: center; }
-                        .download[aria-disabled="true"] { pointer-events: none; background: #8aa99a; }
-                        .download span { display: block; margin-top: 4px; font-size: 13px; font-weight: 500; opacity: .9; }
-                        p { line-height: 1.5; color: #333; }
-                        .done { padding: 14px; background: #fff; border: 1px solid #ddd; border-radius: 8px; }
+                        :root { color-scheme: light; }
+                        * { box-sizing: border-box; }
+                        body { margin: 0; padding: 24px 16px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #163448; background: #f4f7f9; }
+                        main { max-width: 580px; margin: 0 auto; }
+                        .brand { margin-bottom: 16px; color: #128479; font-size: 13px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+                        .card { padding: 24px; background: #fff; border: 1px solid #d8e1e6; border-radius: 14px; box-shadow: 0 8px 30px rgba(22,52,72,.08); }
+                        h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.2; }
+                        p { margin: 8px 0; color: #526976; line-height: 1.55; }
+                        .facts { margin: 18px 0; padding: 14px; background: #f3f8f8; border-radius: 10px; color: #294958; font-weight: 650; }
+                        .download { display: block; padding: 17px 18px; margin: 18px 0 12px; background: #128479; color: #fff; border-radius: 10px; text-decoration: none; font-size: 19px; font-weight: 800; text-align: center; }
+                        .download:focus, .download:hover { background: #0e6f67; outline: 3px solid rgba(18,132,121,.2); }
+                        .download span { display: block; margin-top: 4px; font-size: 13px; font-weight: 550; opacity: .92; overflow-wrap: anywhere; }
+                        .note { padding-top: 12px; border-top: 1px solid #e4eaed; font-size: 14px; }
+                        .unavailable { margin-top: 18px; padding: 14px; color: #7c3437; background: #fff1f1; border-radius: 8px; }
+                        .url { margin-top: 14px; color: #71838d; font-size: 11px; overflow-wrap: anywhere; }
                     </style>
                 </head>
                 <body>
                     <main>
-                        <h1>Download Audio Archive</h1>
-                        <p>Tap once to download {{archiveName}}. It is a single ZIP container with {{selectedCount}} audio file(s), about {{totalSize}} before archive overhead. After the download finishes, the selected originals are moved to the computer backup folder.</p>
-                        <a class="download" href="{{archiveUrl}}"{{disabled}} aria-disabled="{{availableFiles.Count == 0}}">
-                            Download ZIP
-                            <span>{{archiveName}}</span>
-                        </a>
-                        {{(availableFiles.Count == 0 ? "<p class=\"done\">All selected files have already been downloaded from this computer.</p>" : "")}}
+                        <div class="brand">Kiskadee &middot; Private local transfer</div>
+                        <section class="card">
+                            <h1>Download audio archive</h1>
+                            <p>The computer will prepare one no-compression ZIP containing the selected completed audio.</p>
+                            <div class="facts">{{selectedCount}} audio file(s) &middot; about {{totalSize}}</div>
+                            {{downloadControl}}
+                            <p class="note">Keep Kiskadee open until the download finishes. The link does not expire while the ZIP is being prepared or sent, and interrupted downloads support byte-range resume.</p>
+                            <div class="url">{{displayUrl}}</div>
+                        </section>
                     </main>
                 </body>
                 </html>
                 """;
-            await WriteBytesResponseAsync(stream, "200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), null, token);
+            await WriteBytesResponseAsync(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                Encoding.UTF8.GetBytes(html),
+                null,
+                token);
         }
 
-        private async Task<IReadOnlyList<TransferDownload>> SendZipArchiveAsync(NetworkStream stream, CancellationToken token)
+        private async Task<ArchiveSendResult> SendZipArchiveAsync(
+            NetworkStream stream,
+            IReadOnlyDictionary<string, string> requestHeaders,
+            CancellationToken lifetimeToken)
         {
+            if (!await _downloadGate.WaitAsync(0, lifetimeToken))
+            {
+                await WriteTextResponseAsync(
+                    stream,
+                    "409 Conflict",
+                    "Another download is already active. Wait for it to finish or stop it on the computer.",
+                    lifetimeToken);
+                return ArchiveSendResult.NotCompleted;
+            }
+
+            SetDownloadBusy(true);
+            using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+            transferCts.CancelAfter(TransferStallTimeout);
+            var token = transferCts.Token;
+
+            try
+            {
+                var prepared = await GetOrCreatePreparedArchiveAsync(
+                    () => transferCts.CancelAfter(TransferStallTimeout),
+                    token);
+                if (!TryResolveByteRange(
+                        requestHeaders.TryGetValue("Range", out var rangeHeader) ? rangeHeader : null,
+                        prepared.Length,
+                        out var range,
+                        out var isPartial))
+                {
+                    await WriteRangeNotSatisfiableAsync(stream, prepared.Length, token);
+                    SetRetryAvailable("The phone requested an invalid byte range. Retry the download from the same page.");
+                    return ArchiveSendResult.NotCompleted;
+                }
+
+                SetPhase(TransferServerPhase.Downloading, range.Start, prepared.Length, string.Empty);
+                var status = isPartial ? "206 Partial Content" : "200 OK";
+                var contentRange = isPartial ? $"bytes {range.Start}-{range.End}/{prepared.Length}" : null;
+                var header = BuildHeader(
+                    status,
+                    "application/zip",
+                    range.Length,
+                    _payload.ArchiveName,
+                    acceptRanges: true,
+                    contentRange);
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(header), token);
+                transferCts.CancelAfter(TransferStallTimeout);
+
+                await using var fileStream = new FileStream(
+                    prepared.Path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    CopyBufferSize,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                fileStream.Position = range.Start;
+                var buffer = new byte[CopyBufferSize];
+                var remaining = range.Length;
+                var overallPosition = range.Start;
+                while (remaining > 0)
+                {
+                    var requested = (int)Math.Min(buffer.Length, remaining);
+                    var read = await fileStream.ReadAsync(buffer.AsMemory(0, requested), token);
+                    if (read == 0)
+                    {
+                        throw new EndOfStreamException("The prepared ZIP ended before the requested range was complete.");
+                    }
+
+                    var writeStart = overallPosition;
+                    await stream.WriteAsync(buffer.AsMemory(0, read), token);
+                    remaining -= read;
+                    overallPosition += read;
+                    RecordDeliveredRange(writeStart, overallPosition);
+                    SetPhase(TransferServerPhase.Downloading, overallPosition, prepared.Length, string.Empty);
+                    transferCts.CancelAfter(TransferStallTimeout);
+                }
+
+                await stream.FlushAsync(token);
+                transferCts.CancelAfter(TransferStallTimeout);
+                if (GetContiguousDeliveredBytes() >= prepared.Length)
+                {
+                    return new ArchiveSendResult(true, prepared.Files, prepared.Length);
+                }
+
+                SetRetryAvailable(
+                    $"Sent bytes {range.Start}-{range.End}. The link remains available for the rest of the archive.");
+                return ArchiveSendResult.NotCompleted;
+            }
+            catch (OperationCanceledException ex) when (!lifetimeToken.IsCancellationRequested)
+            {
+                SetRetryAvailable(
+                    $"No archive progress was detected for {TransferStallTimeout.TotalMinutes:0} minutes. Retry from the phone.");
+                throw new IOException("The transfer stopped because no data moved for several minutes.", ex);
+            }
+            finally
+            {
+                SetDownloadBusy(false);
+                _downloadGate.Release();
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    CleanupPreparedArchive();
+                }
+            }
+        }
+
+        private async Task<PreparedArchive> GetOrCreatePreparedArchiveAsync(Action reportProgress, CancellationToken token)
+        {
+            lock (_stateGate)
+            {
+                if (_preparedArchive is not null && File.Exists(_preparedArchive.Path))
+                {
+                    return _preparedArchive;
+                }
+            }
+
             var availableFiles = _payload.Files
                 .Where(file => !file.WasMovedToBackup && File.Exists(file.SourcePath))
                 .ToList();
             if (availableFiles.Count == 0)
             {
-                await WriteTextResponseAsync(stream, "404 Not Found", "The selected files are no longer available.", token);
-                return [];
+                throw new FileNotFoundException("The selected files are no longer available.");
             }
+
+            var estimatedBytes = availableFiles.Sum(file => file.Length);
+            ProgramStorageBudget.EnsureWithinBudget(
+                _storageRoot,
+                estimatedBytes,
+                "create phone transfer ZIP container");
+            EnsureTemporaryDriveSpace(estimatedBytes);
 
             var tempPath = Path.Combine(Path.GetTempPath(), $"KiskadeePhoneTransfer_{Guid.NewGuid():N}.zip");
+            lock (_stateGate)
+            {
+                _contiguousDeliveredBytes = 0;
+            }
+            SetPhase(TransferServerPhase.PreparingArchive, 0, estimatedBytes, string.Empty);
             try
             {
-                ProgramStorageBudget.EnsureWithinBudget(
-                    _storageRoot,
-                    availableFiles.Sum(file => file.Length),
-                    "create phone transfer ZIP container");
+                await CreateZipArchiveAsync(
+                    tempPath,
+                    availableFiles,
+                    processedBytes =>
+                    {
+                        SetPhase(TransferServerPhase.PreparingArchive, processedBytes, estimatedBytes, string.Empty);
+                        reportProgress();
+                    },
+                    token);
 
-                await CreateZipArchiveAsync(tempPath, availableFiles, token);
+                var info = new FileInfo(tempPath);
+                if (!info.Exists || info.Length <= 0)
+                {
+                    throw new InvalidDataException("The temporary phone-transfer ZIP was not created correctly.");
+                }
 
-                var zipInfo = new FileInfo(tempPath);
-                var header = BuildHeader("200 OK", "application/zip", zipInfo.Length, _payload.ArchiveName);
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(header), token);
-                await using var fileStream = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                await fileStream.CopyToAsync(stream, token);
-                await stream.FlushAsync(token);
-                return availableFiles;
+                var prepared = new PreparedArchive(tempPath, info.Length, availableFiles);
+                lock (_stateGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        throw new OperationCanceledException(token);
+                    }
+
+                    _preparedArchive = prepared;
+                }
+
+                return prepared;
             }
-            finally
+            catch
             {
                 TryDeleteTempFile(tempPath);
+                throw;
             }
         }
 
-        private static async Task CreateZipArchiveAsync(string zipPath, IReadOnlyList<TransferDownload> files, CancellationToken token)
+        private static async Task CreateZipArchiveAsync(
+            string zipPath,
+            IReadOnlyList<TransferDownload> files,
+            Action<long> reportProgress,
+            CancellationToken token)
         {
-            await using var zipStream = new FileStream(zipPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            await using var zipStream = new FileStream(
+                zipPath,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                CopyBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
             using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: true);
+            var buffer = new byte[CopyBufferSize];
+            long processedBytes = 0;
 
             foreach (var file in files)
             {
                 token.ThrowIfCancellationRequested();
-
                 var entry = archive.CreateEntry(file.DownloadName, CompressionLevel.NoCompression);
                 await using var entryStream = entry.Open();
-                await using var sourceStream = new FileStream(file.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                await sourceStream.CopyToAsync(entryStream, token);
+                await using var sourceStream = new FileStream(
+                    file.SourcePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    CopyBufferSize,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                while (true)
+                {
+                    var read = await sourceStream.ReadAsync(buffer, token);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    await entryStream.WriteAsync(buffer.AsMemory(0, read), token);
+                    processedBytes += read;
+                    reportProgress(processedBytes);
+                }
             }
         }
 
-        private static void TryDeleteTempFile(string path)
+        private static void EnsureTemporaryDriveSpace(long estimatedArchiveBytes)
+        {
+            try
+            {
+                var tempRoot = Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()));
+                if (string.IsNullOrWhiteSpace(tempRoot))
+                {
+                    return;
+                }
+
+                var availableBytes = new DriveInfo(tempRoot).AvailableFreeSpace;
+                const long safetyReserve = 64L * 1024 * 1024;
+                var requiredBytes = estimatedArchiveBytes > long.MaxValue - safetyReserve
+                    ? long.MaxValue
+                    : estimatedArchiveBytes + safetyReserve;
+                if (availableBytes < requiredBytes)
+                {
+                    throw new IOException(
+                        $"The temporary drive does not have enough free space for the ZIP. " +
+                        $"Required: {FormatBytes(requiredBytes)}. Available: {FormatBytes(availableBytes)}.");
+                }
+            }
+            catch (IOException)
+            {
+                throw;
+            }
+            catch
+            {
+                // If Windows cannot report the temp drive, archive creation remains the authoritative check.
+            }
+        }
+
+        private void CleanupPreparedArchive()
+        {
+            string? path;
+            lock (_stateGate)
+            {
+                path = _preparedArchive?.Path;
+            }
+
+            if (string.IsNullOrWhiteSpace(path) || !TryDeleteTempFile(path))
+            {
+                return;
+            }
+
+            lock (_stateGate)
+            {
+                if (string.Equals(_preparedArchive?.Path, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    _preparedArchive = null;
+                }
+            }
+        }
+
+        private static bool TryDeleteTempFile(string path)
         {
             try
             {
@@ -2223,19 +3777,183 @@ public sealed class PhoneTransferForm : Form
                 {
                     File.Delete(path);
                 }
+
+                return true;
             }
             catch
             {
-                // Temp cleanup failure should not change transfer behavior.
+                // An active range response may still have the archive open; its finally block retries.
+                return false;
             }
         }
 
-        private static async Task WriteTextResponseAsync(NetworkStream stream, string status, string message, CancellationToken token)
+        private void SetDownloadBusy(bool busy)
         {
-            await WriteBytesResponseAsync(stream, status, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(message), null, token);
+            lock (_stateGate)
+            {
+                _downloadBusy = busy;
+            }
         }
 
-        private static async Task WriteBytesResponseAsync(NetworkStream stream, string status, string contentType, byte[] body, string? downloadName, CancellationToken token)
+        private void SetPhase(TransferServerPhase phase, long processedBytes, long totalBytes, string detail)
+        {
+            lock (_stateGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                _phase = phase;
+                _processedBytes = Math.Max(0, processedBytes);
+                _totalBytes = Math.Max(0, totalBytes);
+                _detail = detail;
+            }
+        }
+
+        private void SetRetryAvailable(string detail)
+        {
+            lock (_stateGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _phase == TransferServerPhase.Completed)
+                {
+                    return;
+                }
+
+                _phase = TransferServerPhase.RetryAvailable;
+                _detail = detail;
+            }
+        }
+
+        private void RecordDeliveredRange(long start, long endExclusive)
+        {
+            lock (_stateGate)
+            {
+                if (start <= _contiguousDeliveredBytes && endExclusive > _contiguousDeliveredBytes)
+                {
+                    _contiguousDeliveredBytes = endExclusive;
+                }
+            }
+        }
+
+        private long GetContiguousDeliveredBytes()
+        {
+            lock (_stateGate)
+            {
+                return _contiguousDeliveredBytes;
+            }
+        }
+
+        private static bool TryResolveByteRange(
+            string? headerValue,
+            long fullLength,
+            out ByteRange range,
+            out bool isPartial)
+        {
+            range = new ByteRange(0, Math.Max(0, fullLength - 1));
+            isPartial = false;
+            if (string.IsNullOrWhiteSpace(headerValue))
+            {
+                return fullLength > 0;
+            }
+
+            var value = headerValue.Trim();
+            if (!value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)
+                || value.Contains(','))
+            {
+                return false;
+            }
+
+            var specification = value[6..].Trim();
+            var dashIndex = specification.IndexOf('-');
+            if (dashIndex < 0)
+            {
+                return false;
+            }
+
+            var startText = specification[..dashIndex].Trim();
+            var endText = specification[(dashIndex + 1)..].Trim();
+            long start;
+            long end;
+            if (startText.Length == 0)
+            {
+                if (!long.TryParse(endText, NumberStyles.None, CultureInfo.InvariantCulture, out var suffixLength)
+                    || suffixLength <= 0)
+                {
+                    return false;
+                }
+
+                suffixLength = Math.Min(suffixLength, fullLength);
+                start = fullLength - suffixLength;
+                end = fullLength - 1;
+            }
+            else
+            {
+                if (!long.TryParse(startText, NumberStyles.None, CultureInfo.InvariantCulture, out start)
+                    || start < 0
+                    || start >= fullLength)
+                {
+                    return false;
+                }
+
+                if (endText.Length == 0)
+                {
+                    end = fullLength - 1;
+                }
+                else if (!long.TryParse(endText, NumberStyles.None, CultureInfo.InvariantCulture, out end)
+                         || end < start)
+                {
+                    return false;
+                }
+
+                end = Math.Min(end, fullLength - 1);
+            }
+
+            range = new ByteRange(start, end);
+            isPartial = true;
+            return true;
+        }
+
+        private static async Task WriteRangeNotSatisfiableAsync(
+            NetworkStream stream,
+            long fullLength,
+            CancellationToken token)
+        {
+            var body = Encoding.UTF8.GetBytes("The requested byte range is not available.");
+            var header = BuildHeader(
+                "416 Range Not Satisfiable",
+                "text/plain; charset=utf-8",
+                body.Length,
+                null,
+                acceptRanges: true,
+                $"bytes */{fullLength}");
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(header), token);
+            await stream.WriteAsync(body, token);
+            await stream.FlushAsync(token);
+        }
+
+        private static async Task WriteTextResponseAsync(
+            NetworkStream stream,
+            string status,
+            string message,
+            CancellationToken token)
+        {
+            await WriteBytesResponseAsync(
+                stream,
+                status,
+                "text/plain; charset=utf-8",
+                Encoding.UTF8.GetBytes(message),
+                null,
+                token);
+        }
+
+        private static async Task WriteBytesResponseAsync(
+            NetworkStream stream,
+            string status,
+            string contentType,
+            byte[] body,
+            string? downloadName,
+            CancellationToken token)
         {
             var header = BuildHeader(status, contentType, body.Length, downloadName);
             await stream.WriteAsync(Encoding.ASCII.GetBytes(header), token);
@@ -2243,18 +3961,34 @@ public sealed class PhoneTransferForm : Form
             await stream.FlushAsync(token);
         }
 
-        private static string BuildHeader(string status, string contentType, long contentLength, string? downloadName)
+        private static string BuildHeader(
+            string status,
+            string contentType,
+            long contentLength,
+            string? downloadName,
+            bool acceptRanges = false,
+            string? contentRange = null)
         {
             var builder = new StringBuilder()
                 .Append("HTTP/1.1 ").Append(status).Append("\r\n")
                 .Append("Content-Type: ").Append(contentType).Append("\r\n")
-                .Append("Content-Length: ").Append(contentLength).Append("\r\n")
+                .Append("Content-Length: ").Append(contentLength.ToString(CultureInfo.InvariantCulture)).Append("\r\n")
                 .Append("Connection: close\r\n")
                 .Append("X-Content-Type-Options: nosniff\r\n")
                 .Append("Cache-Control: no-store\r\n")
                 .Append("Referrer-Policy: no-referrer\r\n")
                 .Append("X-Frame-Options: DENY\r\n")
                 .Append("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n");
+
+            if (acceptRanges)
+            {
+                builder.Append("Accept-Ranges: bytes\r\n");
+            }
+
+            if (!string.IsNullOrWhiteSpace(contentRange))
+            {
+                builder.Append("Content-Range: ").Append(contentRange).Append("\r\n");
+            }
 
             if (!string.IsNullOrWhiteSpace(downloadName))
             {
@@ -2289,13 +4023,54 @@ public sealed class PhoneTransferForm : Form
             return builder.Length == 0 ? "download" : builder.ToString();
         }
 
+        private static async Task<HttpRequest?> ReadRequestAsync(NetworkStream stream, CancellationToken token)
+        {
+            var requestLine = await ReadRequestLineAsync(stream, token);
+            if (string.IsNullOrWhiteSpace(requestLine))
+            {
+                return null;
+            }
+
+            var requestParts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (requestParts.Length < 2)
+            {
+                return null;
+            }
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var index = 0; index < 200; index++)
+            {
+                var line = await ReadRequestLineAsync(stream, token);
+                if (string.IsNullOrEmpty(line))
+                {
+                    break;
+                }
+
+                var separator = line.IndexOf(':');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var name = line[..separator].Trim();
+                var value = line[(separator + 1)..].Trim();
+                if (name.Length > 0)
+                {
+                    headers[name] = value;
+                }
+            }
+
+            var path = requestParts[1].Split('?', 2)[0];
+            return new HttpRequest(requestParts[0], path, headers);
+        }
+
         private static async Task<string?> ReadRequestLineAsync(NetworkStream stream, CancellationToken token)
         {
             var bytes = new List<byte>(128);
+            var buffer = new byte[1];
             while (bytes.Count < 8192)
             {
-                var buffer = new byte[1];
-                var read = await stream.ReadAsync(buffer.AsMemory(0, 1), token);
+                var read = await stream.ReadAsync(buffer, token);
                 if (read == 0)
                 {
                     break;
@@ -2315,16 +4090,27 @@ public sealed class PhoneTransferForm : Form
             return bytes.Count == 0 ? null : Encoding.ASCII.GetString(bytes.ToArray());
         }
 
-        private static async Task DrainHeadersAsync(NetworkStream stream, CancellationToken token)
+        private sealed record PreparedArchive(
+            string Path,
+            long Length,
+            IReadOnlyList<TransferDownload> Files);
+
+        private sealed record HttpRequest(
+            string Method,
+            string Path,
+            IReadOnlyDictionary<string, string> Headers);
+
+        private readonly record struct ByteRange(long Start, long End)
         {
-            for (var index = 0; index < 200; index++)
-            {
-                var line = await ReadRequestLineAsync(stream, token);
-                if (string.IsNullOrEmpty(line))
-                {
-                    return;
-                }
-            }
+            public long Length => End - Start + 1;
+        }
+
+        private sealed record ArchiveSendResult(
+            bool Completed,
+            IReadOnlyList<TransferDownload> Files,
+            long ArchiveLength)
+        {
+            public static ArchiveSendResult NotCompleted { get; } = new(false, [], 0);
         }
     }
 
@@ -2341,4 +4127,16 @@ public sealed class PhoneTransferForm : Form
 
         return $"{value:0.##} {units[unit]}";
     }
+}
+
+public sealed class NovelDeletionRequestedEventArgs(
+    string novelKey,
+    string novelPath,
+    string novelTitle) : EventArgs
+{
+    public string NovelKey { get; } = novelKey;
+
+    public string NovelPath { get; } = novelPath;
+
+    public string NovelTitle { get; } = novelTitle;
 }

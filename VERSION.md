@@ -1,6 +1,6 @@
 # Version
 
-Current version: 1.25.0
+Current version: 1.29.1
 
 Version numbering continues from the original Python-script lineage.
 
@@ -18,6 +18,47 @@ When program behavior changes, update:
 - this file's current version and changelog
 
 ## Changelog
+
+### 1.29.1 - 2026-08-01
+
+- Fixed `Delete Entire Novel...` silently ignoring clicks while another novel was processing or Phone Transfer was rescanning audio. Existing legacy novels with progress, manifest, or scrape-state files remain supported.
+- Phone Transfer now opens the guarded deletion review for an inactive selected novel during generation or Missing Audio repair, while the exact active novel remains protected at every deletion validation stage. Active transfers and backup actions show an explicit busy message instead of an unresponsive button.
+- Added immediate request logging, legacy-state preflight feedback, and visible handoff failure messages so the deletion flow cannot fail silently.
+- Kept the backup-deletion workflow busy from its initial scope scan through confirmation and completion, preventing another deletion handoff or form close during that review.
+
+### 1.29.0 - 2026-08-01
+
+- Added `Delete Entire Novel...` directly to Phone Transfer's `Choose audio` section. It hands the exact selected title to the guarded Novel Library with that novel pre-checked and focused.
+- Preserved the two default-No confirmations, final scope revalidation, ownership/link guards, exact transfer-backup cleanup, and prefix-similar novel protection. The request stays bound to Phone Transfer's original exact output root/path and is disabled for loose root audio and while scanning, sharing, backup work, scraping, or repair is active.
+
+### 1.28.1 - 2026-08-01
+
+- Removed asterisk formatting markers from the final text sent to every speech engine, so effects such as `*thud*`, `**BAM**`, and `***CRASH!***` are spoken without audible star/asterisk characters while retaining the effect words.
+
+### 1.28.0 - 2026-08-01
+
+- Added a persistent per-novel character directory with idempotent chapter observations, aliases, occurrence and chapter counts, explicit gender/description evidence, conflict handling, legacy glossary import, and occurrence-ranked JSON and Markdown files.
+- Kept each novel's character directory loaded for the processing session and supplied a bounded, relevance-ranked context to every local AI editor chunk; pronouns are corrected only when the referent is clear and saved evidence is high-confidence.
+- Added the visible `Character list` action for opening the current novel's readable, occurrence-ranked directory.
+- Added a `Manage Novels` library with checked selection, exact file/size previews, two default-No confirmations, scope revalidation, OneDrive-aware link protection, and permanent whole-novel deletion.
+- Whole-novel deletion also removes exact-name phone-transfer backup subtrees across every batch, while preserving similarly named novels, mixed batches, and the backup root.
+- Added `.kiskadee-novel.json` ownership markers and refused to claim populated, unrelated output folders so the deletion library only manages recognized Kiskadee novels.
+
+### 1.27.0 - 2026-07-29
+
+- Added a smooth activity-log transition that promotes the live log to the top of the workflow when generation or Missing Audio repair starts, then returns it to the bottom on Stop, completion, or failure.
+- Replaced backup folder-selection dialogs with a visible, multi-select transfer-backup manager showing title, saved date, file count, and size.
+- Added direct `Restore Selected` and confirmed `Delete Selected` actions with collision-safe restore names, OneDrive-aware link and path-containment checks, exact deletion scope, and transfer/backup concurrency guards.
+
+### 1.26.0 - 2026-07-29
+
+- Added fast built-in Windows TTS as the recommended default speech engine, with installed Windows voice discovery, saved engine/voice/rate settings, direct WAV generation, and the existing MP3 pipeline.
+- Kept Piper available as an optional neural speech engine while moving normal runs and Missing Audio repair onto one shared speech-engine abstraction.
+- Completely redesigned the main window around the source, narration, chapter-processing, activity, and library workflows, and made Phone Transfer modeless so run controls remain accessible.
+- Redesigned Phone Transfer into clear selection, secure-download, and backup steps with copy-link, archive preparation, transfer progress, and more useful status messaging.
+- Replaced the fixed 15-minute transfer cutoff with a 60-minute inactivity window that pauses throughout archive preparation and active downloads.
+- Added one-time prepared ZIP reuse, guarded downloads, HTTP byte-range resume support, and safe large-file response lengths for interrupted multi-gigabyte transfers.
+- Fixed Missing Audio repair acquiring the same output-file lock twice.
 
 ### 1.25.0 - 2026-07-07
 

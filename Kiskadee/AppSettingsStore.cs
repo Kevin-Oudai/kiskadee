@@ -24,7 +24,13 @@ internal sealed class AppSettingsStore
                 return new AppSettings();
             }
 
-            return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(Path, Encoding.UTF8)) ?? new AppSettings();
+            var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(Path, Encoding.UTF8)) ?? new AppSettings();
+            return settings with
+            {
+                SpeechEngine = string.IsNullOrWhiteSpace(settings.SpeechEngine) ? "Windows" : settings.SpeechEngine,
+                SpeechVoice = settings.SpeechVoice ?? string.Empty,
+                Mp3Volume = settings.Mp3Volume <= 0 ? 100 : settings.Mp3Volume
+            };
         }
         catch
         {
@@ -52,4 +58,8 @@ internal sealed record AppSettings(
     int AudioWorkers = 3,
     string DefaultOutputFolder = "",
     bool EditorCleanup = false,
-    bool LocalAiEditor = false);
+    bool LocalAiEditor = false,
+    string SpeechEngine = "Windows",
+    string SpeechVoice = "",
+    int SpeechRate = 0,
+    int Mp3Volume = 100);
